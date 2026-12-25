@@ -1,5 +1,7 @@
 import { storageService } from '../storage/index.js';
 import { readInvoiceImage } from '../storage/invoiceImage.js';
+import { env } from '../../config/env.js';
+import { resolveShopAppUrl } from '../email/appLinks.js';
 import PDFDocument from 'pdfkit';
 import QRCode from 'qrcode';
 import fs from 'fs';
@@ -9,6 +11,23 @@ import { fileURLToPath } from 'url';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const FONT_PATH = path.resolve(__dirname, '../../assets/fonts/AnekGujarati.ttf');
+
+/**
+ * Public shop origin for the Digital Bill footer link.
+ * FRONTEND_ORIGIN is a comma-separated CORS allowlist and must not be used here.
+ */
+export function resolveDigitalBillBaseUrl() {
+  return resolveShopAppUrl({
+    nodeEnv: env.NODE_ENV,
+    configured: env.SHOP_APP_URL
+  });
+}
+
+export function buildDigitalBillUrl(token) {
+  const cleanToken = String(token || '').trim();
+  if (!cleanToken) return null;
+  return `${resolveDigitalBillBaseUrl()}/api/v1/public/bills/download/${cleanToken}`;
+}
 
 /**
  * Extract clean VPA from raw string or upi:// URI
@@ -146,12 +165,11 @@ export async function generateBillPdfBuffer({ imageOwners, record, type = 'sale'
       doc.on('end', () => resolve(Buffer.concat(chunks)));
       doc.on('error', (err) => reject(err));
 
-      const baseUrl = (process.env.FRONTEND_ORIGIN || process.env.BASE_URL || 'https://kapadkart.in').replace(/\/+$/, '');
-  const digitalInvoiceUrl =
-    record?.shared_url ||
-    record?.download_url ||
-    record?.share_url ||
-    (token ? `${baseUrl}/public/bills/download/${token}` : null);
+      const digitalInvoiceUrl =
+        record?.shared_url ||
+        record?.download_url ||
+        record?.share_url ||
+        buildDigitalBillUrl(token);
 
   const hasFont = fs.existsSync(FONT_PATH);
   if (hasFont) {
