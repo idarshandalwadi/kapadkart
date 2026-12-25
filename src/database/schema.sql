@@ -119,6 +119,8 @@ CREATE TABLE IF NOT EXISTS app.products (
 CREATE INDEX IF NOT EXISTS idx_products_tenant_id ON app.products (tenant_id);
 CREATE INDEX IF NOT EXISTS idx_products_tenant_created ON app.products (tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_products_tenant_qty ON app.products (tenant_id, total_quantity);
+-- Existing databases created before barcode was added still have the old products table.
+ALTER TABLE app.products ADD COLUMN IF NOT EXISTS barcode VARCHAR(64);
 CREATE UNIQUE INDEX IF NOT EXISTS products_tenant_id_barcode_key
   ON app.products (tenant_id, barcode)
   WHERE barcode IS NOT NULL AND TRIM(barcode) <> '';
