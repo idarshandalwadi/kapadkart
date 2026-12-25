@@ -1,3 +1,5 @@
+import { outstanding } from './bookingReturns.js';
+import { listAssetRefs } from '../../services/storage/storageKey.js';
 import { Router } from "express";
 import { prisma } from "../../config/prisma.js";
 import { recordActivity } from "../../services/activity/activityService.js";
@@ -71,6 +73,7 @@ router.get('/products', async (req, res, next) => {
       where.OR = [
         { productName: { contains: search, mode: 'insensitive' } },
         { productCode: { contains: search, mode: 'insensitive' } },
+        { barcode: { contains: search, mode: 'insensitive' } },
         { brand: { contains: search, mode: 'insensitive' } },
         { category: { contains: search, mode: 'insensitive' } },
         { gender: { contains: search, mode: 'insensitive' } },
@@ -90,6 +93,7 @@ router.get('/products', async (req, res, next) => {
       quantity: 'totalQuantity',
       total_quantity: 'totalQuantity',
       product_code: 'productCode',
+      barcode: 'barcode',
       category: 'category',
       brand: 'brand',
       created_at: 'createdAt',
@@ -101,26 +105,91 @@ router.get('/products', async (req, res, next) => {
     const startDate = req.query.use_date || req.query.pickup_date || req.query.useDate || req.query.pickupDate;
     const returnDate = req.query.return_date || req.query.returnDate;
 
-    const [countTotal, countOutOfStock, countLowStock, countInStock, total, products] = await Promise.all([
-      prisma.product.count({ where: { tenantId } }),
-      prisma.product.count({ where: { tenantId, totalQuantity: { lte: 0 } } }),
-      prisma.product.count({ where: { tenantId, totalQuantity: { gt: 0, lte: lowStockThreshold } } }),
-      prisma.product.count({ where: { tenantId, totalQuantity: { gt: lowStockThreshold } } }),
+    // Single-pass aggregate query for tenant stock summary (replaces 4 separate count() scans)
+    const [summaryRows, total, products] = await Promise.all([
+      prisma.$queryRaw`
+        SELECT
+          COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE total_quantity <= 0)::int AS out_of_stock,
+          COUNT(*) FILTER (WHERE total_quantity > 0 AND total_quantity <= ${lowStockThreshold})::int AS low_stock,
+          COUNT(*) FILTER (WHERE total_quantity > ${lowStockThreshold})::int AS in_stock
+        FROM app.products
+        WHERE tenant_id = ${tenantId}::uuid
+      `,
       prisma.product.count({ where }),
       prisma.product.findMany({
         where,
         orderBy: { [sortField]: sortOrder },
         skip,
-        take: limit,
-        include: getProductStockInclude({ excludeBookingId, startDate, returnDate })
+        take: limit
       })
     ]);
+
+    const summary = summaryRows?.[0] || {};
+    const countTotal = Number(summary.total) || 0;
+    const countOutOfStock = Number(summary.out_of_stock) || 0;
+    const countLowStock = Number(summary.low_stock) || 0;
+    const countInStock = Number(summary.in_stock) || 0;
+
+    // Compute sold & rented totals via DB-level groupBy for only this page's product IDs (O(1) Map lookup)
+    const productIds = products.map((p) => p.id);
+    const soldMap = new Map();
+    const rentedMap = new Map();
+
+    if (productIds.length > 0) {
+      const now = new Date();
+      const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0);
+      const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      const rangeStart = startDate && !Number.isNaN(new Date(startDate).getTime()) ? new Date(startDate) : startOfDay;
+      const rangeEnd = returnDate && !Number.isNaN(new Date(returnDate).getTime()) ? new Date(returnDate) : endOfDay;
+
+      const bookingWhere = {
+        productId: { in: productIds },
+        isActive: true,
+        tenantId,
+        booking: { tenantId, status: { notIn: ['cancelled', 'returned', 'completed'] } },
+        blockStart: { lte: rangeEnd },
+        blockEnd: { gte: rangeStart }
+      };
+      if (excludeBookingId) {
+        bookingWhere.bookingId = { not: excludeBookingId };
+      }
+
+      const [soldGroups, rentedGroups] = await Promise.all([
+        prisma.saleItem.groupBy({
+          by: ['productId'],
+          where: {
+            productId: { in: productIds },
+            tenantId,
+            sale: { tenantId, status: { not: 'cancelled' } }
+          },
+          _sum: { quantity: true }
+        }),
+        prisma.bookingItem.findMany({
+          where: bookingWhere,
+          select: { productId: true, quantity: true, returns: { where: { tenantId }, select: { returnedQuantity: true } } }
+        })
+      ]);
+
+      for (const g of soldGroups) {
+        soldMap.set(g.productId, Number(g._sum?.quantity) || 0);
+      }
+      for (const g of rentedGroups) {
+        rentedMap.set(g.productId, (rentedMap.get(g.productId) || 0) + outstanding(g));
+      }
+    }
 
     const totalPages = Math.ceil(total / limit) || 1;
 
     res.status(200).json({
       status: 'success',
-      data: products.map(formatProduct),
+      data: products.map((p) =>
+        formatProduct({
+          ...p,
+          soldQuantity: soldMap.get(p.id) || 0,
+          rentedQuantity: rentedMap.get(p.id) || 0
+        })
+      ),
       pagination: {
         page,
         limit,
@@ -153,6 +222,7 @@ router.post('/products', async (req, res, next) => {
     const {
       product_name,
       product_code,
+      barcode = null,
       size = 'FREE',
       image = '',
       image2 = '',
@@ -168,6 +238,10 @@ router.post('/products', async (req, res, next) => {
       description = '',
       status
     } = req.body;
+
+    if (listAssetRefs([image, image2]).length > 2) {
+      return res.status(400).json({ status: 'error', message: 'Maximum two images per product' });
+    }
 
     if (!product_name || !product_code) {
       return res.status(400).json({ status: 'error', message: 'Product name and product code are required' });
@@ -214,6 +288,17 @@ router.post('/products', async (req, res, next) => {
     const cleanBrand = brand ? String(brand).trim() : null;
     const cleanGender = gender ? String(gender).trim() : null;
     const cleanStatus = status ? String(status).trim() : 'Available';
+    const cleanBarcode = barcode !== undefined && barcode !== null && String(barcode).trim()
+      ? String(barcode).trim()
+      : null;
+
+    if (cleanBarcode && cleanBarcode.length > 64) {
+      return res.status(400).json({
+        status: 'error',
+        field: 'barcode',
+        message: 'Barcode must be 64 characters or fewer'
+      });
+    }
 
     const product = await prisma.$transaction(async (tx) => {
       // 1. Enforce Product Creation Quota Limit
@@ -238,6 +323,7 @@ router.post('/products', async (req, res, next) => {
           tenantId,
           productName: product_name,
           productCode: product_code,
+          barcode: cleanBarcode,
           size: size || 'FREE',
           image: image || '',
           image2: image2 || '',
@@ -293,6 +379,15 @@ router.post('/products', async (req, res, next) => {
 
     res.status(201).json({ status: 'success', data: formatProduct(product) });
   } catch (error) {
+    if (error?.code === 'P2002' && String(error?.meta?.target || '').includes('barcode')) {
+      return res.status(409).json({
+        status: 'error',
+        code: 'DUPLICATE_BARCODE',
+        field: 'barcode',
+        message: 'A product with this barcode already exists in your shop.',
+        fieldErrors: { barcode: 'This barcode is already assigned to another product.' }
+      });
+    }
     if (error.statusCode) {
       return res.status(error.statusCode).json({
         status: 'error',
@@ -326,7 +421,7 @@ router.get('/products/:id', async (req, res, next) => {
           { productCode: id }
         ].filter(Boolean)
       },
-      include: getProductStockInclude({ excludeBookingId, startDate, returnDate })
+      include: getProductStockInclude({ tenantId, excludeBookingId, startDate, returnDate })
     });
 
     if (!product) {
@@ -350,6 +445,7 @@ router.put('/products/:id', async (req, res, next) => {
     const {
       product_name,
       product_code,
+      barcode,
       size,
       image,
       image2,
@@ -414,11 +510,31 @@ router.put('/products/:id', async (req, res, next) => {
       }
     }
 
+    const cleanBarcode = barcode !== undefined
+      ? (barcode !== null && String(barcode).trim() ? String(barcode).trim() : null)
+      : undefined;
+
+    if (cleanBarcode && cleanBarcode.length > 64) {
+      return res.status(400).json({
+        status: 'error',
+        field: 'barcode',
+        message: 'Barcode must be 64 characters or fewer'
+      });
+    }
+
+    if ((image !== undefined || image2 !== undefined) && listAssetRefs([
+      image === undefined ? existing.image : image,
+      image2 === undefined ? existing.image2 : image2
+    ]).length > 2) {
+      return res.status(400).json({ status: 'error', message: 'Maximum two images per product' });
+    }
+
     const updated = await prisma.product.update({
       where: { id },
       data: {
         productName: product_name !== undefined ? product_name : undefined,
         productCode: product_code !== undefined ? product_code : undefined,
+        barcode: cleanBarcode,
         size: size !== undefined ? size : undefined,
         image: image !== undefined ? image : undefined,
         image2: image2 !== undefined ? image2 : undefined,
@@ -446,10 +562,8 @@ router.put('/products/:id', async (req, res, next) => {
     if (image !== undefined || image2 !== undefined) {
       await storageService.deleteRemoved(
         [existing.image, existing.image2],
-        [
-          image !== undefined ? image : existing.image,
-          image2 !== undefined ? image2 : existing.image2
-        ]
+        [updated.image, updated.image2],
+        tenantId
       );
     }
 
@@ -474,11 +588,20 @@ router.put('/products/:id', async (req, res, next) => {
 
     const refreshed = await prisma.product.findUnique({
       where: { id },
-      include: getProductStockInclude()
+      include: getProductStockInclude({ tenantId })
     });
 
     res.status(200).json({ status: 'success', data: formatProduct(refreshed || updated) });
   } catch (error) {
+    if (error?.code === 'P2002' && String(error?.meta?.target || '').includes('barcode')) {
+      return res.status(409).json({
+        status: 'error',
+        code: 'DUPLICATE_BARCODE',
+        field: 'barcode',
+        message: 'A product with this barcode already exists in your shop.',
+        fieldErrors: { barcode: 'This barcode is already assigned to another product.' }
+      });
+    }
     next(error);
   }
 });
@@ -621,7 +744,7 @@ router.post('/products/:id/add-stock', async (req, res, next) => {
 
     const refreshed = await prisma.product.findUnique({
       where: { id },
-      include: getProductStockInclude()
+      include: getProductStockInclude({ tenantId })
     });
 
     res.status(200).json({
@@ -644,8 +767,8 @@ router.post('/products/:id/restore-damaged', async (req, res, next) => {
     const { id } = req.params;
     const { quantity, reason } = req.body;
 
-    const qtyToRestore = parseInt(quantity, 10);
-    if (!qtyToRestore || qtyToRestore <= 0) {
+    const qtyToRestore = typeof quantity === 'string' || typeof quantity === 'number' ? Number(quantity) : NaN;
+    if (!Number.isInteger(qtyToRestore) || qtyToRestore <= 0 || qtyToRestore > 2147483647) {
       return res.status(400).json({
         status: 'error',
         message: 'Quantity to restore must be a positive integer'
@@ -663,17 +786,30 @@ router.post('/products/:id/restore-damaged', async (req, res, next) => {
       });
     }
 
-    const log = await prisma.productInventoryLog.create({
-      data: {
-        tenantId,
-        productId: id,
-        changeType: 'RESTORED',
-        quantity: qtyToRestore,
-        previousQuantity: existing.totalQuantity,
-        newQuantity: existing.totalQuantity,
-        reason: reason ? String(reason).trim() : 'Repaired damaged stock',
-        createdBy: req.tenantUser?.email || req.user?.email || 'Tenant User'
+    const { log, repaired } = await prisma.$transaction(async tx => {
+      const restored = await tx.product.updateMany({
+        where: { id, tenantId, damagedQuantity: { gte: qtyToRestore } },
+        data: { damagedQuantity: { decrement: qtyToRestore } }
+      });
+      if (restored.count !== 1) {
+        throw Object.assign(new Error('Cannot restore more than the damaged quantity.'), { statusCode: 400 });
       }
+      const repaired = await tx.product.findUnique({
+        where: { id, tenantId }, include: getProductStockInclude({ tenantId })
+      });
+      const log = await tx.productInventoryLog.create({
+        data: {
+          tenantId,
+          productId: id,
+          changeType: 'RESTORED',
+          quantity: qtyToRestore,
+          previousQuantity: existing.totalQuantity,
+          newQuantity: existing.totalQuantity,
+          reason: reason ? String(reason).trim() : 'Repaired damaged stock',
+          createdBy: req.tenantUser?.email || req.user?.email || 'Tenant User'
+        }
+      });
+      return { log, repaired };
     });
 
     recordActivity({
@@ -692,7 +828,7 @@ router.post('/products/:id/restore-damaged', async (req, res, next) => {
     res.status(200).json({
       status: 'success',
       message: `Successfully restored ${qtyToRestore} unit(s) to active stock`,
-      data: formatProduct(existing),
+      data: formatProduct(repaired),
       log: formatInventoryLog(log)
     });
   } catch (error) {

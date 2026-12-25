@@ -1,3 +1,4 @@
+import { bookingScope, lockReservation, outstanding, processReturn } from './bookingReturns.js';
 import { Router } from "express";
 import crypto from "crypto";
 import { prisma } from "../../config/prisma.js";
@@ -42,7 +43,7 @@ router.get('/bookings', async (req, res, next) => {
     const now = new Date();
     const endOf6Days = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 6, 23, 59, 59, 999);
 
-    const where = { tenantId };
+    const where = bookingScope(tenantId);
 
     if (tab === 'deliveries') {
       // Pickups & Deliveries due from today to next 6 days (including any overdue pickups)
@@ -173,7 +174,7 @@ router.post('/bookings', async (req, res, next) => {
     const invalidBookingItem = items.some((item) => {
       const price = Number(item.unit_rent);
       const qty = Number(item.quantity);
-      return !Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty < 1;
+      return !Number.isFinite(price) || price <= 0 || !Number.isInteger(qty) || qty < 1;
     });
     if (invalidBookingItem) {
       return res.status(400).json({
@@ -258,11 +259,12 @@ router.post('/bookings', async (req, res, next) => {
 
       // Overbooking Protection check for each item
       for (const item of items) {
-        const { product_id, quantity = 1 } = item;
+        const { product_id } = item;
+        const quantity = Number(item.quantity);
 
         // 1. Lock product row using raw SQL for update
         const prods = await tx.$queryRaw`
-          SELECT id, product_name, total_quantity 
+          SELECT id, product_name, total_quantity - damaged_quantity AS total_quantity
           FROM app.products 
           WHERE id = ${product_id}::uuid AND tenant_id = ${tenantId}::uuid 
           FOR UPDATE;
@@ -278,7 +280,10 @@ router.post('/bookings', async (req, res, next) => {
         const conflictRes = await tx.$queryRaw`
           SELECT COALESCE(MAX(used), 0) AS max_used
           FROM (
-            SELECT SUM(bi.quantity) AS used
+            SELECT SUM(GREATEST(0, bi.quantity - COALESCE((
+                SELECT SUM(br.returned_quantity) FROM app.booking_returns br
+                WHERE br.booking_item_id = bi.id AND br.tenant_id = bi.tenant_id
+              ), 0))) AS used
             FROM generate_series(${pickup_date}::date, ${return_date}::date, interval '1 day') AS d(day)
             JOIN app.booking_items bi
               ON bi.tenant_id = ${tenantId}::uuid
@@ -363,7 +368,7 @@ router.post('/bookings', async (req, res, next) => {
             tenantId,
             bookingId: createdBooking.id,
             productId: item.product_id,
-            quantity: item.quantity || 1,
+            quantity: Number(item.quantity),
             unitRent: item.unit_rent || 0,
             rentalDays: item.rental_days || 1,
             totalAmount: item.total_amount || 0,
@@ -478,12 +483,14 @@ router.get('/bookings/availability', async (req, res, next) => {
         include: {
           bookingItems: {
             where: {
+              tenantId,
               isActive: true,
-              booking: { status: { not: 'cancelled' } },
+              booking: { tenantId, status: { notIn: ['cancelled', 'returned', 'completed'] } },
               blockStart: { lte: returnDate },
               blockEnd: { gte: pickupDate }
             },
             include: {
+              returns: { where: { tenantId }, select: { returnedQuantity: true } },
               booking: {
                 select: {
                   id: true,
@@ -505,12 +512,12 @@ router.get('/bookings/availability', async (req, res, next) => {
       const inStock = Math.max(0, Number(prod.totalQuantity) || 0);
       const damaged = Number(prod.damagedQuantity) || 0;
 
-      const activeBookings = (prod.bookingItems || []).map((bi) => ({
+      const activeBookings = (prod.bookingItems || []).filter(outstanding).map((bi) => ({
         booking_id: bi.booking?.id,
         bill_no: bi.booking?.billNo,
         customer_name: bi.booking?.customerName,
         phone_number: bi.booking?.phoneNumber,
-        quantity: bi.quantity,
+        quantity: outstanding(bi),
         pickup_date: bi.booking?.pickupDate || bi.blockStart,
         return_date: bi.booking?.returnDate || bi.blockEnd,
         status: bi.booking?.status || bi.status
@@ -581,8 +588,9 @@ router.get('/bookings/calendar', async (req, res, next) => {
 
     const itemWhere = {
       tenantId,
+      product: { tenantId },
       isActive: true,
-      booking: { status: { not: 'cancelled' } },
+      booking: { tenantId, status: { notIn: ['cancelled', 'returned', 'completed'] } },
       blockStart: { lte: to },
       blockEnd: { gte: from }
     };
@@ -595,6 +603,7 @@ router.get('/bookings/calendar', async (req, res, next) => {
     const bookingItems = await prisma.bookingItem.findMany({
       where: itemWhere,
       include: {
+        returns: { where: { tenantId }, select: { returnedQuantity: true } },
         product: {
           select: {
             id: true,
@@ -626,7 +635,7 @@ router.get('/bookings/calendar', async (req, res, next) => {
       }
     });
 
-    const events = bookingItems.map((bi) => ({
+    const events = bookingItems.filter(outstanding).map((bi) => ({
       id: bi.id,
       booking_id: bi.booking?.id,
       bill_no: bi.booking?.billNo,
@@ -637,7 +646,7 @@ router.get('/bookings/calendar', async (req, res, next) => {
       product_code: bi.product?.productCode,
       product_image: bi.product?.image,
       product_size: bi.product?.size,
-      quantity: bi.quantity,
+      quantity: outstanding(bi),
       unit_rent: bi.unitRent,
       total_amount: bi.totalAmount,
       status: bi.booking?.status || bi.status,
@@ -689,7 +698,7 @@ router.get('/bookings/:id', async (req, res, next) => {
       return res.status(404).json({ status: 'error', message: 'Booking not found' });
     }
     const booking = await prisma.booking.findFirst({
-      where: { id, tenantId },
+      where: { id, ...bookingScope(tenantId) },
       include: {
         bookingItems: {
           include: {
@@ -720,7 +729,7 @@ router.post('/bookings/:id/share-link', async (req, res, next) => {
     const { id } = req.params;
 
     const booking = await prisma.booking.findFirst({
-      where: { id, tenantId }
+      where: { id, ...bookingScope(tenantId) }
     });
 
     if (!booking) {
@@ -769,7 +778,7 @@ router.put('/bookings/:id', async (req, res, next) => {
     }
 
     const existingBooking = await prisma.booking.findFirst({
-      where: { id, tenantId },
+      where: { id, ...bookingScope(tenantId) },
       include: { bookingItems: true }
     });
 
@@ -806,6 +815,7 @@ router.put('/bookings/:id', async (req, res, next) => {
     } = req.body;
 
     const updatedBooking = await prisma.$transaction(async (tx) => {
+      await lockReservation(tx, tenantId, id);
       // 1. If cancelling the booking
       if (status && status.toLowerCase() === 'cancelled') {
         await tx.bookingItem.updateMany({
@@ -813,7 +823,7 @@ router.put('/bookings/:id', async (req, res, next) => {
           data: { isActive: false }
         });
         return tx.booking.update({
-          where: { id },
+          where: { id, tenantId },
           data: { status: 'cancelled' },
           include: { bookingItems: { include: { product: true } } }
         });
@@ -828,7 +838,9 @@ router.put('/bookings/:id', async (req, res, next) => {
       if (extra_phone_number !== undefined) updateData.extraPhoneNumber = extra_phone_number ? extra_phone_number.trim() : null;
       if (village_address !== undefined) updateData.villageAddress = village_address ? village_address.trim() : '-';
       if (notes !== undefined) updateData.notes = notes ? notes.trim() : null;
-      if (status !== undefined) updateData.status = status;
+      if (status !== undefined && status !== existingBooking.status) {
+        throw Object.assign(new Error('Use the handover or return action to change booking status.'), { statusCode: 400 });
+      }
       if (pickup_date !== undefined) updateData.pickupDate = effectivePickup;
       if (return_date !== undefined) updateData.returnDate = effectiveReturn;
       if (rental_days !== undefined) updateData.rentalDays = parseInt(rental_days, 10) || 1;
@@ -844,7 +856,7 @@ router.put('/bookings/:id', async (req, res, next) => {
         const invalidBookingItem = items.some((item) => {
           const price = Number(item.unit_rent);
           const qty = Number(item.quantity);
-          return !Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty < 1;
+          return !Number.isFinite(price) || price <= 0 || !Number.isInteger(qty) || qty < 1;
         });
         if (invalidBookingItem) {
           const itemErr = new Error('Each booking item must have a quantity of at least 1 and a rental price greater than 0.');
@@ -854,10 +866,11 @@ router.put('/bookings/:id', async (req, res, next) => {
 
         // Overbooking check for each item, excluding this booking's own reservations
         for (const item of items) {
-          const { product_id, quantity = 1 } = item;
+          const { product_id } = item;
+          const quantity = Number(item.quantity);
 
           const prods = await tx.$queryRaw`
-            SELECT id, product_name, total_quantity 
+            SELECT id, product_name, total_quantity - damaged_quantity AS total_quantity
             FROM app.products 
             WHERE id = ${product_id}::uuid AND tenant_id = ${tenantId}::uuid 
             FOR UPDATE;
@@ -872,7 +885,10 @@ router.put('/bookings/:id', async (req, res, next) => {
           const conflictRes = await tx.$queryRaw`
             SELECT COALESCE(MAX(used), 0) AS max_used
             FROM (
-              SELECT SUM(bi.quantity) AS used
+              SELECT SUM(GREATEST(0, bi.quantity - COALESCE((
+                SELECT SUM(br.returned_quantity) FROM app.booking_returns br
+                WHERE br.booking_item_id = bi.id AND br.tenant_id = bi.tenant_id
+              ), 0))) AS used
               FROM generate_series(${effectivePickup}::date, ${effectiveReturn}::date, interval '1 day') AS d(day)
               JOIN app.booking_items bi
                 ON bi.tenant_id = ${tenantId}::uuid
@@ -940,7 +956,7 @@ router.put('/bookings/:id', async (req, res, next) => {
               tenantId,
               bookingId: id,
               productId: item.product_id,
-              quantity: item.quantity || 1,
+              quantity: Number(item.quantity),
               unitRent: item.unit_rent || 0,
               rentalDays: item.rental_days || updateData.rentalDays || existingBooking.rentalDays || 1,
               totalAmount: item.total_amount || 0,
@@ -948,7 +964,7 @@ router.put('/bookings/:id', async (req, res, next) => {
               blockStart: effectivePickup,
               blockEnd: effectiveReturn,
               isActive: true,
-              status: item.status || 'pending'
+              status: 'pending'
             }
           });
         }
@@ -962,7 +978,7 @@ router.put('/bookings/:id', async (req, res, next) => {
       }
 
       return tx.booking.update({
-        where: { id },
+        where: { id, tenantId },
         data: updateData,
         include: {
           bookingItems: {
@@ -1007,7 +1023,7 @@ router.delete('/bookings/:id', async (req, res, next) => {
     }
 
     const booking = await prisma.booking.findFirst({
-      where: { id, tenantId }
+      where: { id, ...bookingScope(tenantId) }
     });
 
     if (!booking) {
@@ -1015,8 +1031,9 @@ router.delete('/bookings/:id', async (req, res, next) => {
     }
 
     await prisma.$transaction(async (tx) => {
+      await lockReservation(tx, tenantId, id);
       await tx.bookingItem.deleteMany({ where: { bookingId: id, tenantId } });
-      await tx.booking.delete({ where: { id } });
+      await tx.booking.delete({ where: { id, tenantId } });
     });
 
     recordActivity({
@@ -1049,7 +1066,7 @@ router.post('/bookings/:id/send', async (req, res, next) => {
     }
 
     const booking = await prisma.booking.findFirst({
-      where: { id, tenantId },
+      where: { id, ...bookingScope(tenantId) },
       include: {
         bookingItems: {
           include: {
@@ -1087,8 +1104,9 @@ router.post('/bookings/:id/send', async (req, res, next) => {
     const newDepositPaid = currentDepositPaid || depositPayment > 0;
 
     const updatedBooking = await prisma.$transaction(async (tx) => {
+      await lockReservation(tx, tenantId, id);
       const updated = await tx.booking.update({
-        where: { id },
+        where: { id, tenantId },
         data: {
           status: 'sent',
           paidAmount: newPaidAmount,
@@ -1180,146 +1198,24 @@ router.post('/bookings/:id/return', async (req, res, next) => {
       return res.status(404).json({ status: 'error', message: 'Booking not found' });
     }
 
-    const booking = await prisma.booking.findFirst({
-      where: { id, tenantId },
-      include: {
-        bookingItems: {
-          include: {
-            product: true,
-            returns: true
-          }
-        }
-      }
-    });
-
-    if (!booking) {
-      return res.status(404).json({ status: 'error', message: 'Booking not found' });
-    }
-
-    if (booking.status === 'cancelled') {
-      return res.status(400).json({ status: 'error', message: 'Cannot process return for a cancelled booking' });
-    }
-
-    const { items = [], notes: overallNotes, payment = {} } = req.body || {};
-    if (!Array.isArray(items) || items.length === 0) {
-      return res.status(400).json({ status: 'error', message: 'At least one item return must be provided' });
-    }
-
-    const directPayNow = Math.max(0, Number(payment.direct_payment_amount) || 0);
-    const discountNow = Math.max(0, Number(payment.discount_amount) || 0);
-    const payMethod = payment.payment_method ? String(payment.payment_method).toUpperCase() : 'CASH';
-
-    const currentPaid = Number(booking.paidAmount || 0);
-    const currentDiscount = Number(booking.discountAmount || 0);
-    const currentRentalTotal = Number(booking.rentalTotal || 0);
-
-    const updatedPaid = Math.round((currentPaid + directPayNow) * 100) / 100;
-    const updatedDiscount = Math.round((currentDiscount + discountNow) * 100) / 100;
-    const updatedDue = Math.max(0, Math.round((currentRentalTotal - updatedPaid - discountNow) * 100) / 100);
-
-    const updatedBooking = await prisma.$transaction(async (tx) => {
-      // 1. Record return items
-      for (const item of items) {
-        const retQty = Math.max(0, parseInt(item.returned_quantity, 10) || 0);
-        if (retQty > 0) {
-          await tx.bookingReturn.create({
-            data: {
-              tenantId,
-              bookingItemId: item.booking_item_id,
-              returnedQuantity: retQty,
-              returnedAt: new Date(),
-              status: (Number(item.damage_quantity) || 0) > 0 ? 'damaged' : 'returned',
-              lateDays: Math.max(0, parseInt(item.late_days, 10) || 0),
-              latePenalty: Math.max(0, Number(item.late_penalty) || 0),
-              damageQuantity: Math.max(0, parseInt(item.damage_quantity, 10) || 0),
-              damageAmount: Math.max(0, Number(item.damage_amount) || 0),
-              otherPenalty: Math.max(0, Number(item.other_penalty) || 0),
-              totalPenalty: Math.round(((Number(item.late_penalty) || 0) + (Number(item.damage_amount) || 0) + (Number(item.other_penalty) || 0)) * 100) / 100,
-              notes: item.notes ? String(item.notes).trim() : null,
-              createdBy: req.user?.username || req.user?.email || 'tenant'
-            }
-          });
-        }
-      }
-
-      // 2. Check full vs partial return status
-      const allReturns = await tx.bookingReturn.findMany({
-        where: { tenantId, bookingItemId: { in: booking.bookingItems.map(b => b.id) } }
-      });
-      const itemReturnMap = {};
-      for (const r of allReturns) {
-        itemReturnMap[r.bookingItemId] = (itemReturnMap[r.bookingItemId] || 0) + r.returnedQuantity;
-      }
-      const allReturned = booking.bookingItems.every(bi => (itemReturnMap[bi.id] || 0) >= bi.quantity);
-      const newStatus = allReturned ? 'returned' : 'partially_returned';
-
-      // 3. Update booking items status if fully returned
-      for (const bi of booking.bookingItems) {
-        if ((itemReturnMap[bi.id] || 0) >= bi.quantity) {
-          await tx.bookingItem.update({
-            where: { id: bi.id },
-            data: { status: 'returned', updatedAt: new Date() }
-          });
-        }
-      }
-
-      // 4. Update booking record
-      const updatedNotes = overallNotes
-        ? (booking.notes ? `${booking.notes}\n${overallNotes}` : overallNotes)
-        : booking.notes;
-
-      const updated = await tx.booking.update({
-        where: { id },
-        data: {
-          status: newStatus,
-          paidAmount: updatedPaid,
-          discountAmount: updatedDiscount,
-          dueAmount: updatedDue,
-          notes: updatedNotes,
-          updatedAt: new Date()
-        },
-        include: {
-          bookingItems: {
-            include: {
-              product: true,
-              returns: true
-            }
-          }
-        }
-      });
-
-      // 5. Record settlement payment if direct payment was collected
-      if (directPayNow > 0) {
-        await tx.payment.create({
-          data: {
-            tenantId,
-            bookingId: id,
-            amount: directPayNow,
-            paymentMethod: payMethod,
-            paymentType: updatedDue === 0 ? 'FINAL' : 'PARTIAL',
-            allocation: 'RENTAL',
-            direction: 'INFLOW',
-            notes: `Collected at return settlement for booking #${booking.billNo}`,
-            createdBy: req.user?.username || req.user?.email || 'tenant'
-          }
-        });
-      }
-
-      return updated;
-    });
+    const actor = req.user?.username || req.user?.email || 'tenant';
+    const updatedBooking = await prisma.$transaction(
+      tx => processReturn(tx, tenantId, id, req.body, actor),
+      { maxWait: 10000, timeout: 25000 }
+    );
 
     recordActivity({
       tenantId,
       action: 'update',
       entityType: 'booking',
       entityId: id,
-      summary: `Processed return for booking #${booking.billNo} (${updatedBooking.status})`,
+      summary: `Processed return for booking #${updatedBooking.billNo} (${updatedBooking.status})`,
       req
     });
 
     res.status(200).json({
       status: 'success',
-      message: `Return for booking #${booking.billNo} processed successfully`,
+      message: `Return for booking #${updatedBooking.billNo} processed successfully`,
       data: formatBooking(updatedBooking)
     });
   } catch (error) {

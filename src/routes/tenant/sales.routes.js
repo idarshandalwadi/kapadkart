@@ -1,3 +1,4 @@
+import { saleScope, saleInclude, quantity, validateSaleProducts, changeSaleStock, lockSale } from './saleOwnership.js';
 import { Router } from "express";
 import crypto from "crypto";
 import { prisma } from "../../config/prisma.js";
@@ -37,7 +38,7 @@ router.get('/sales', async (req, res, next) => {
     const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
     const skip = (page - 1) * limit;
 
-    const where = { tenantId };
+    const where = saleScope(tenantId);
     if (status && status !== 'all') {
       where.status = { equals: status, mode: 'insensitive' };
     }
@@ -47,8 +48,8 @@ router.get('/sales', async (req, res, next) => {
         { billNo: { contains: search, mode: 'insensitive' } },
         { phoneNumber: { contains: search, mode: 'insensitive' } },
         { villageAddress: { contains: search, mode: 'insensitive' } },
-        { saleItems: { some: { product: { productName: { contains: search, mode: 'insensitive' } } } } },
-        { saleItems: { some: { product: { productCode: { contains: search, mode: 'insensitive' } } } } }
+        { saleItems: { some: { tenantId, product: { tenantId, productName: { contains: search, mode: 'insensitive' } } } } },
+        { saleItems: { some: { tenantId, product: { tenantId, productCode: { contains: search, mode: 'insensitive' } } } } }
       ];
     }
     if (from || to) {
@@ -75,13 +76,7 @@ router.get('/sales', async (req, res, next) => {
       prisma.sale.count({ where }),
       prisma.sale.findMany({
         where,
-        include: {
-          saleItems: {
-            include: {
-              product: true
-            }
-          }
-        },
+        include: saleInclude(tenantId),
         orderBy: { [orderByField]: sortOrder },
         skip,
         take: limit
@@ -138,13 +133,13 @@ router.post('/sales', async (req, res, next) => {
       notes = ''
     } = req.body;
 
-    if (!customer_name || !phone_number || items.length === 0) {
+    if (!customer_name || !phone_number || !Array.isArray(items) || items.length === 0) {
       return res.status(400).json({ status: 'error', message: 'Missing customer info or items for POS sale' });
     }
 
     const invalidSaleItem = items.some((item) => {
-      const price = Number(item.unit_price);
-      const qty = Number(item.quantity);
+      const price = Number(item?.unit_price);
+      const qty = quantity(item?.quantity);
       return !Number.isFinite(price) || price <= 0 || !Number.isFinite(qty) || qty < 1;
     });
     if (invalidSaleItem) {
@@ -179,6 +174,7 @@ router.post('/sales', async (req, res, next) => {
     const netSaleTotal = Math.max(0, grossItemsTotal - discountVal + taxVal);
 
     const sale = await prisma.$transaction(async (tx) => {
+      await validateSaleProducts(tx, tenantId, items);
       // 0. Ensure unique sequential bill number per tenant (starts at S-0000001)
       let finalBillNo = bill_no ? String(bill_no).trim() : '';
       if (!finalBillNo) {
@@ -257,13 +253,7 @@ router.post('/sales', async (req, res, next) => {
         });
 
         // Decrement inventory stock on retail sale
-        await tx.product.updateMany({
-          where: { id: item.product_id, tenantId },
-          data: {
-            totalQuantity: { decrement: item.quantity },
-            updatedAt: new Date()
-          }
-        });
+        const stock = await changeSaleStock(tx, tenantId, item.product_id, -itemQty);
 
         // Record log
         await tx.productInventoryLog.create({
@@ -271,9 +261,8 @@ router.post('/sales', async (req, res, next) => {
             tenantId,
             productId: item.product_id,
             changeType: 'SALE',
-            quantity: item.quantity,
-            previousQuantity: 0,
-            newQuantity: 0,
+            quantity: itemQty,
+            ...stock,
             reason: 'Retail POS sale checkout',
             createdBy: req.tenantUser?.email || req.user?.email || 'Tenant User'
           }
@@ -302,7 +291,8 @@ router.post('/sales', async (req, res, next) => {
 
     res.status(201).json({ status: 'success', data: formatSale(sale) });
   } catch (error) {
-    res.status(error.statusCode || 400).json({
+    if (!error.statusCode) return next(error);
+    res.status(error.statusCode).json({
       status: 'error',
       success: false,
       code: error.code || 'SALE_CREATE_ERROR',
@@ -328,7 +318,7 @@ router.put('/sales/:id', async (req, res, next) => {
     }
 
     const existingSale = await prisma.sale.findFirst({
-      where: { id, tenantId },
+      where: { id, ...saleScope(tenantId) },
       include: { saleItems: true }
     });
 
@@ -367,16 +357,12 @@ router.put('/sales/:id', async (req, res, next) => {
     }
 
     const updatedSale = await prisma.$transaction(async (tx) => {
-      // 1. If cancelling a previously non-cancelled sale, restore stock
+      await lockSale(tx, tenantId, existingSale);
+      if (!isCancelling && items !== undefined) await validateSaleProducts(tx, tenantId, items);
+      // 1. If cancelling a previously non-cancelled sale, restore stock with accurate inventory logs
       if (status && status.toLowerCase() === 'cancelled' && existingSale.status.toLowerCase() !== 'cancelled') {
         for (const item of existingSale.saleItems) {
-          await tx.product.updateMany({
-            where: { id: item.productId, tenantId },
-            data: {
-              totalQuantity: { increment: item.quantity },
-              updatedAt: new Date()
-            }
-          });
+          const stock = await changeSaleStock(tx, tenantId, item.productId, item.quantity);
 
           await tx.productInventoryLog.create({
             data: {
@@ -384,18 +370,19 @@ router.put('/sales/:id', async (req, res, next) => {
               productId: item.productId,
               changeType: 'RESTOCK',
               quantity: item.quantity,
-              previousQuantity: 0,
-              newQuantity: 0,
+              ...stock,
               reason: `Sale #${existingSale.billNo} cancelled - stock restored`,
+              referenceType: 'sale',
+              referenceId: existingSale.id,
               createdBy: req.tenantUser?.email || req.user?.email || 'Tenant User'
             }
           });
         }
 
         return tx.sale.update({
-          where: { id },
+          where: { id, tenantId },
           data: { status: 'cancelled' },
-          include: { saleItems: { include: { product: true } } }
+          include: saleInclude(tenantId)
         });
       }
 
@@ -418,13 +405,7 @@ router.put('/sales/:id', async (req, res, next) => {
       if (items && Array.isArray(items) && items.length > 0) {
         // Return previous stock first
         for (const prevItem of existingSale.saleItems) {
-          await tx.product.updateMany({
-            where: { id: prevItem.productId, tenantId },
-            data: {
-              totalQuantity: { increment: prevItem.quantity },
-              updatedAt: new Date()
-            }
-          });
+          await changeSaleStock(tx, tenantId, prevItem.productId, prevItem.quantity);
         }
 
         // Delete old sale items
@@ -481,13 +462,7 @@ router.put('/sales/:id', async (req, res, next) => {
             }
           });
 
-          await tx.product.updateMany({
-            where: { id: item.product_id, tenantId },
-            data: {
-              totalQuantity: { decrement: itemQty },
-              updatedAt: new Date()
-            }
-          });
+          await changeSaleStock(tx, tenantId, item.product_id, -itemQty);
         }
       } else {
         // Items not changed, but discount, tax, or paid amount might have changed
@@ -503,9 +478,9 @@ router.put('/sales/:id', async (req, res, next) => {
       }
 
       return tx.sale.update({
-        where: { id },
+        where: { id, tenantId },
         data: updateData,
-        include: { saleItems: { include: { product: true } } }
+        include: saleInclude(tenantId)
       });
     });
 
@@ -533,28 +508,35 @@ router.get('/sales/report-summary', async (req, res, next) => {
     const tenantId = req.tenantId;
     const chartDays = Math.min(365, Math.max(1, parseInt(req.query.chart_days, 10) || 7));
 
-    const [completedSalesAgg, completedCount, cancelledCount, itemsSoldAgg] = await Promise.all([
+    const [completedSalesAgg, completedCount, cancelledCount, itemsSoldAgg, returnsAgg] = await Promise.all([
       prisma.sale.aggregate({
-        where: { tenantId, status: { in: ['completed', 'COMPLETED'] } },
+        where: { ...saleScope(tenantId), status: { in: ['completed', 'COMPLETED', 'partially_returned', 'PARTIALLY_RETURNED', 'returned', 'RETURNED'] } },
         _sum: { saleTotal: true }
       }),
       prisma.sale.count({
-        where: { tenantId, status: { in: ['completed', 'COMPLETED'] } }
+        where: { ...saleScope(tenantId), status: { in: ['completed', 'COMPLETED', 'partially_returned', 'PARTIALLY_RETURNED'] } }
       }),
       prisma.sale.count({
-        where: { tenantId, status: { in: ['cancelled', 'CANCELLED'] } }
+        where: { ...saleScope(tenantId), status: { in: ['cancelled', 'CANCELLED'] } }
       }),
       prisma.saleItem.aggregate({
         where: {
           tenantId,
-          sale: { status: { in: ['completed', 'COMPLETED'] } }
+          product: { tenantId },
+          sale: { ...saleScope(tenantId), status: { in: ['completed', 'COMPLETED', 'partially_returned', 'PARTIALLY_RETURNED', 'returned', 'RETURNED'] } }
         },
         _sum: { quantity: true }
+      }),
+      prisma.saleReturn.aggregate({
+        where: { tenantId, sale: saleScope(tenantId), product: { tenantId }, saleItem: { tenantId } },
+        _sum: { refundAmount: true, returnedQuantity: true }
       })
     ]);
 
-    const totalRevenueCompleted = Number(completedSalesAgg._sum?.saleTotal || 0);
-    const totalProductsSold = Number(itemsSoldAgg._sum?.quantity || 0);
+    const totalRefunded = Number(returnsAgg._sum?.refundAmount || 0);
+    const totalReturnedUnits = Number(returnsAgg._sum?.returnedQuantity || 0);
+    const totalRevenueCompleted = Math.max(0, Number(completedSalesAgg._sum?.saleTotal || 0) - totalRefunded);
+    const totalProductsSold = Math.max(0, Number(itemsSoldAgg._sum?.quantity || 0) - totalReturnedUnits);
 
     const now = new Date();
     const days = [];
@@ -573,7 +555,7 @@ router.get('/sales/report-summary', async (req, res, next) => {
 
     const periodSales = await prisma.sale.findMany({
       where: {
-        tenantId,
+        ...saleScope(tenantId),
         status: { in: ['completed', 'COMPLETED'] },
         createdAt: { gte: chartStartDate, lte: chartEndDate }
       },
@@ -583,7 +565,7 @@ router.get('/sales/report-summary', async (req, res, next) => {
         paidAmount: true,
         discountAmount: true,
         taxAmount: true,
-        saleItems: { select: { totalAmount: true } }
+        saleItems: { where: { tenantId, product: { tenantId } }, select: { totalAmount: true } }
       }
     });
 
@@ -657,14 +639,8 @@ router.get('/sales/:id', async (req, res, next) => {
     }
 
     const sale = await prisma.sale.findFirst({
-      where: { id, tenantId },
-      include: {
-        saleItems: {
-          include: {
-            product: true
-          }
-        }
-      }
+      where: { id, ...saleScope(tenantId) },
+      include: saleInclude(tenantId)
     });
 
     if (!sale) {
@@ -672,6 +648,229 @@ router.get('/sales/:id', async (req, res, next) => {
     }
 
     res.status(200).json({ status: 'success', data: formatSale(sale) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+/**
+ * POST /api/v1/tenant/sales/:id/returns
+ * Process a partial or full retail sales return (credit note) within 45 days of sale creation.
+ * Damaged items only go into damagedQuantity when explicitly verified by the user (damage_verified: true).
+ */
+router.post('/sales/:id/returns', async (req, res, next) => {
+  try {
+    const tenantId = req.tenantId;
+    const { id } = req.params;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+    if (!isUuid) {
+      return res.status(404).json({ status: 'error', message: 'Sale not found' });
+    }
+
+    const { items = [], refund_method = 'cash', reason = '', notes = '' } = req.body || {};
+    if (!Array.isArray(items) || items.length === 0) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Please select at least one item and quantity to return.'
+      });
+    }
+
+    const existingSale = await prisma.sale.findFirst({
+      where: { id, ...saleScope(tenantId) },
+      include: saleInclude(tenantId)
+    });
+
+    if (!existingSale) {
+      return res.status(404).json({ status: 'error', message: 'Sale not found' });
+    }
+
+    const currentStatus = String(existingSale.status || '').toLowerCase();
+    if (currentStatus === 'cancelled') {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Cancelled sales cannot accept returns.'
+      });
+    }
+
+    // Strict 45-day return window after sale creation date
+    const saleAgeDays = (Date.now() - new Date(existingSale.createdAt).getTime()) / (1000 * 60 * 60 * 24);
+    if (saleAgeDays > 45) {
+      return res.status(400).json({
+        status: 'error',
+        code: 'RETURN_WINDOW_EXPIRED',
+        message: 'Returns are no longer allowed after 45 days from sale date.'
+      });
+    }
+
+    const saleItemMap = new Map(existingSale.saleItems.map((si) => [si.id, si]));
+    const allowedRefundMethods = new Set(['cash', 'upi', 'card', 'store_credit', 'none']);
+    const safeRefundMethod = allowedRefundMethods.has(String(refund_method || '').toLowerCase())
+      ? String(refund_method).toLowerCase()
+      : 'cash';
+
+    const validatedLines = [];
+    const seenItems = new Set();
+    for (const reqItem of items) {
+      const saleItemId = reqItem?.sale_item_id || reqItem?.saleItemId;
+      const qty = quantity(reqItem?.quantity ?? reqItem?.returned_quantity);
+      if (!saleItemId || !qty || seenItems.has(saleItemId)) {
+        return res.status(400).json({ status: 'error', message: 'Choose each sale item once with a positive whole quantity.' });
+      }
+      seenItems.add(saleItemId);
+      const saleItem = saleItemMap.get(saleItemId);
+      if (!saleItem) {
+        return res.status(400).json({
+          status: 'error',
+          message: 'One of the selected items does not belong to this sale.'
+        });
+      }
+
+      const alreadyReturned = (saleItem.returns || []).reduce(
+        (sum, r) => sum + (Number(r.returnedQuantity) || 0),
+        0
+      );
+      const returnable = Math.max(0, Number(saleItem.quantity) - alreadyReturned);
+      if (qty > returnable) {
+        return res.status(400).json({
+          status: 'error',
+          code: 'RETURN_QTY_EXCEEDED',
+          message: `Cannot return ${qty} of "${saleItem.product?.productName || 'item'}". Only ${returnable} remaining returnable.`
+        });
+      }
+
+      const rawCondition = String(reqItem.condition || 'good').toLowerCase();
+      const condition = rawCondition === 'damaged' ? 'damaged' : 'good';
+      const damageVerified = Boolean(reqItem.damage_verified ?? reqItem.damageVerified);
+
+      // Damaged stock must be explicitly verified by the user (never defaulted)
+      if (condition === 'damaged' && !damageVerified) {
+        return res.status(400).json({
+          status: 'error',
+          code: 'DAMAGE_VERIFICATION_REQUIRED',
+          message: `Please confirm damage verification for "${saleItem.product?.productName || 'item'}" before moving it to damaged stock.`
+        });
+      }
+
+      const lineTotal = Number(saleItem.totalAmount) || 0;
+      const perUnitAmount = Number(saleItem.quantity) > 0 ? lineTotal / Number(saleItem.quantity) : 0;
+      const rawRefund = reqItem.refund_amount !== undefined && reqItem.refund_amount !== '' && reqItem.refund_amount !== null
+        ? Number(reqItem.refund_amount)
+        : perUnitAmount * qty;
+      const refundAmount = Number.isFinite(rawRefund) ? Math.max(0, Number(rawRefund.toFixed(2))) : 0;
+
+      validatedLines.push({
+        saleItem,
+        quantity: qty,
+        condition,
+        damageVerified,
+        refundAmount,
+        itemReason: reqItem.reason ? String(reqItem.reason).trim().slice(0, 255) : null
+      });
+    }
+
+    if (validatedLines.length === 0) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'Please enter a return quantity of at least 1 for at least one item.'
+      });
+    }
+
+    const updatedSale = await prisma.$transaction(async (tx) => {
+      await lockSale(tx, tenantId, existingSale);
+      const actor = req.tenantUser?.email || req.user?.email || 'Tenant User';
+      const cleanReason = reason ? String(reason).trim().slice(0, 255) : null;
+      const cleanNotes = notes ? String(notes).trim().slice(0, 400) : null;
+
+      for (const line of validatedLines) {
+        await tx.saleReturn.create({
+          data: {
+            tenantId,
+            saleId: existingSale.id,
+            saleItemId: line.saleItem.id,
+            productId: line.saleItem.productId,
+            returnedQuantity: line.quantity,
+            refundAmount: line.refundAmount,
+            refundMethod: safeRefundMethod,
+            condition: line.condition,
+            damageVerified: line.condition === 'damaged' ? line.damageVerified : false,
+            reason: line.itemReason || cleanReason,
+            notes: cleanNotes,
+            createdBy: actor
+          }
+        });
+
+        const productId = line.saleItem.productId;
+        const damaged = line.condition === 'damaged';
+        let stock;
+        if (damaged) {
+          const product = await tx.product.update({
+            where: { id: productId, tenantId },
+            data: { damagedQuantity: { increment: line.quantity }, updatedAt: new Date() },
+            select: { totalQuantity: true }
+          });
+          stock = { previousQuantity: product.totalQuantity, newQuantity: product.totalQuantity };
+        } else {
+          stock = await changeSaleStock(tx, tenantId, productId, line.quantity);
+        }
+        await tx.productInventoryLog.create({
+          data: {
+            tenantId, productId,
+            changeType: damaged ? 'SALE_RETURN_DAMAGED' : 'SALE_RETURN',
+            quantity: line.quantity,
+            ...stock,
+            reason: 'Sale #' + existingSale.billNo + (damaged
+              ? ' return (verified damaged) — moved to damaged stock'
+              : ' return — stock restored'),
+            referenceType: 'sale',
+            referenceId: existingSale.id,
+            createdBy: actor
+          }
+        });
+      }
+
+      // Recompute sale status: returned (all items returned) vs partially_returned
+      const freshItems = await tx.saleItem.findMany({
+        where: { saleId: existingSale.id, tenantId, product: { tenantId } },
+        include: { returns: { where: { tenantId, saleId: existingSale.id }, select: { returnedQuantity: true } } }
+      });
+
+      const allReturned = freshItems.every((si) => {
+        const retSum = (si.returns || []).reduce((s, r) => s + (Number(r.returnedQuantity) || 0), 0);
+        return retSum >= Number(si.quantity);
+      });
+      const anyReturned = freshItems.some((si) => {
+        const retSum = (si.returns || []).reduce((s, r) => s + (Number(r.returnedQuantity) || 0), 0);
+        return retSum > 0;
+      });
+      const nextStatus = allReturned ? 'returned' : anyReturned ? 'partially_returned' : existingSale.status;
+
+      return tx.sale.update({
+        where: { id: existingSale.id, tenantId },
+        data: { status: nextStatus, updatedAt: new Date() },
+        include: saleInclude(tenantId)
+      });
+    });
+
+    const totalQtyReturned = validatedLines.reduce((s, l) => s + l.quantity, 0);
+    const totalRefundAmount = validatedLines.reduce((s, l) => s + l.refundAmount, 0);
+
+    recordActivity({
+      tenantId,
+      action: 'return',
+      entityType: 'sale',
+      entityId: existingSale.id,
+      summary: `Returned ${totalQtyReturned} item(s) from Sale #${existingSale.billNo} (Refund: ₹${totalRefundAmount.toFixed(2)})`,
+      changes: {
+        bill_no: existingSale.billNo,
+        status: updatedSale.status,
+        returned_quantity: totalQtyReturned,
+        refund_amount: totalRefundAmount,
+        refund_method: safeRefundMethod
+      },
+      req
+    });
+
+    res.status(200).json({ status: 'success', data: formatSale(updatedSale) });
   } catch (error) {
     next(error);
   }
@@ -692,7 +891,7 @@ router.post('/sales/:id/share-link', async (req, res, next) => {
     }
 
     const sale = await prisma.sale.findFirst({
-      where: { id, tenantId }
+      where: { id, ...saleScope(tenantId) }
     });
 
     if (!sale) {

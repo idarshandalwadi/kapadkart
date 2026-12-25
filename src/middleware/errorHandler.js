@@ -49,6 +49,23 @@ export function errorHandler(err, req, res, _next) { // eslint-disable-line no-u
       });
     }
 
+    // 1b. Tenant + Barcode duplicate
+    if (
+      target.includes('barcode') ||
+      target.includes('products_tenant_id_barcode_key') ||
+      /barcode/i.test(errMessage)
+    ) {
+      return res.status(409).json({
+        status: 'error',
+        success: false,
+        code: 'DUPLICATE_BARCODE',
+        message: 'This barcode is already assigned to another product in your shop.',
+        fieldErrors: {
+          barcode: 'This barcode is already assigned to another product in your shop.'
+        }
+      });
+    }
+
     // 2. Tenant Slug duplicate
     if (
       target.includes('slug') ||
@@ -118,10 +135,54 @@ export function errorHandler(err, req, res, _next) { // eslint-disable-line no-u
     });
   }
 
+  // Foreign key / related record constraint
+  if (err.code === 'P2003') {
+    return res.status(409).json({
+      status: 'error',
+      success: false,
+      code: 'RELATED_RECORD_EXISTS',
+      message: 'This action cannot be completed because this record is linked to other data.'
+    });
+  }
+
+  // Database schema mismatch (missing table/column) or connectivity failure — never leak ORM/SQL details to clients
+  const isSchemaError = err.code === 'P2021' || err.code === 'P2022';
+  const isDbConnectionError =
+    err.code === 'P1001' ||
+    err.code === 'P1002' ||
+    err.code === 'P1008' ||
+    err.code === 'ECONNREFUSED' ||
+    err.name === 'PrismaClientInitializationError';
+  const isPrismaInternalError =
+    isSchemaError ||
+    isDbConnectionError ||
+    err.name === 'PrismaClientValidationError' ||
+    err.name === 'PrismaClientKnownRequestError' ||
+    err.name === 'PrismaClientUnknownRequestError' ||
+    err.name === 'PrismaClientRustPanicError';
+
+  if (isSchemaError || isDbConnectionError) {
+    logger.error(isSchemaError ? 'Database schema mismatch' : 'Database connection failure', {
+      code: err.code || err.name,
+      meta: err.meta,
+      error: err.message,
+      url: req.originalUrl,
+      method: req.method
+    });
+
+    return res.status(503).json({
+      status: 'error',
+      success: false,
+      code: isSchemaError ? 'DATABASE_SCHEMA_ERROR' : 'DATABASE_UNAVAILABLE',
+      message: 'Service is temporarily unavailable. Please try again in a moment or contact support.'
+    });
+  }
+
   const rawStatus = err.status || err.statusCode;
   const status = Number.isInteger(rawStatus) && rawStatus >= 400 ? rawStatus : 500;
 
   logger.error('Unhandled error occurred', {
+    code: err.code || err.name,
     error: err.message,
     status,
     url: req.originalUrl,
@@ -129,27 +190,37 @@ export function errorHandler(err, req, res, _next) { // eslint-disable-line no-u
     stack: env.NODE_ENV === 'development' ? err.stack : undefined
   });
 
+  // Never expose raw internal, ORM, or SQL error messages to API clients
+  const looksInternal =
+    isPrismaInternalError ||
+    /prisma|invocation:|does not exist in the current database|\bSELECT\b|\bINSERT\b|\bUPDATE\b|\bDELETE\b|ECONNREFUSED/i.test(
+      String(err.message || '')
+    );
+
+  const safeMessage =
+    status >= 500 || looksInternal
+      ? 'Something went wrong on our server. Please try again later.'
+      : err.message || 'Request could not be completed.';
+
   const response = {
     status: 'error',
     success: false,
-    code: err.code || (status === 404 ? 'NOT_FOUND' : status === 403 ? 'FORBIDDEN' : status === 409 ? 'CONFLICT' : status === 400 ? 'BAD_REQUEST' : 'INTERNAL_ERROR'),
-    message: status === 500 && env.NODE_ENV === 'production'
-      ? 'An unexpected internal error occurred.'
-      : err.message || 'Internal Server Error'
+    code:
+      status >= 500 && !err.code
+        ? 'INTERNAL_ERROR'
+        : isPrismaInternalError
+          ? 'INTERNAL_ERROR'
+          : err.code || (status === 404 ? 'NOT_FOUND' : status === 403 ? 'FORBIDDEN' : status === 409 ? 'CONFLICT' : status === 400 ? 'BAD_REQUEST' : 'INTERNAL_ERROR'),
+    message: safeMessage
   };
 
-  if (err.fieldErrors) {
+  if (err.fieldErrors && status < 500) {
     response.fieldErrors = err.fieldErrors;
   }
 
-  // Include validation details if error is a ZodError or has details
-  if (err.errors || err.details) {
+  // Include validation details only for 4xx client errors (never for 5xx/internal crashes)
+  if ((err.errors || err.details) && status < 500 && !looksInternal) {
     response.details = err.errors || err.details;
-  }
-
-  // Include stack trace only in development
-  if (env.NODE_ENV === 'development' && err.stack) {
-    response.stack = err.stack;
   }
 
   res.status(status).json(response);

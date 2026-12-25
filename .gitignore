@@ -37,3 +37,30 @@ test-smtp.js
 Thumbs.db
 .idea/
 .vscode/
+
+# Local upload regression suite and temporary fixtures
+/.upload-tests/
+
+# Local invoice security regression tests and disposable fixtures
+/.pdf-security-tests/
+
+# Isolated deletion tests and disposable storage fixtures
+/.deletion-tests/
+
+# Isolated configuration and authentication tests
+/.jwt-security-tests/
+
+# Isolated sales ownership regression suite
+/.sales-security-tests/
+
+# Disposable booking return tests and database fixtures
+/.booking-security-tests/
+
+# Local portal separation checks and production build fixtures
+/.portal-tests/
+/.cache-security-tests/
+
+
+# Local VAPT database verification scripts
+/scripts/check-booking-returns.sql
+/scripts/check-sale-ownership.sql

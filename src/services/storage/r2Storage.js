@@ -1,3 +1,4 @@
+import { isManagedImageKey } from './storageKey.js';
 import path from 'path';
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { env } from '../../config/env.js';
@@ -57,29 +58,17 @@ export class R2StorageProvider {
     };
   }
 
-  /**
-   * Object keys do not include the bucket. Path-style URLs sometimes do.
-   */
-  objectKey(key) {
-    let value = String(key || '').trim().replace(/^\/+/, '');
-    if (this.bucket && value.startsWith(`${this.bucket}/`)) {
-      value = value.slice(this.bucket.length + 1);
-    }
-    return value;
-  }
-
   async deleteFile(key) {
-    const objectKey = this.objectKey(key);
-    if (!objectKey) return false;
+    if (!this.bucket || !isManagedImageKey(key)) return false;
     try {
       const command = new DeleteObjectCommand({
         Bucket: this.bucket,
-        Key: objectKey
+        Key: key
       });
       await this.client.send(command);
       return true;
-    } catch (err) {
-      console.warn('[R2Storage] Delete error:', err.message);
+    } catch {
+      console.warn('[Storage] Cloud image deletion failed');
       return false;
     }
   }

@@ -1,3 +1,4 @@
+import { isManagedImageKey } from './storageKey.js';
 import fs from 'fs';
 import path from 'path';
 
@@ -39,23 +40,23 @@ export class LocalStorageProvider {
    * Delete file from local disk
    */
   async deleteFile(key) {
-    if (!key) return false;
-    const safeKey = path.normalize(key).replace(/^(\.\.[/\\])+/, '');
-    const filePath = path.join(this.uploadDir, safeKey);
-
-    // Guard against path traversal outside uploadDir
-    if (!filePath.startsWith(this.uploadDir)) {
-      throw new Error('Access denied: invalid file key path');
-    }
-
+    if (!isManagedImageKey(key)) return false;
     try {
-      if (fs.existsSync(filePath)) {
-        await fs.promises.unlink(filePath);
-        return true;
+      const root = await fs.promises.realpath(this.uploadDir);
+      let target = root;
+      for (const segment of key.split('/')) {
+        target = path.join(target, segment);
+        const stat = await fs.promises.lstat(target);
+        if (stat.isSymbolicLink()) return false;
       }
-      return false;
-    } catch (err) {
-      console.warn('[LocalStorage] Delete error:', err.message);
+      const stat = await fs.promises.lstat(target);
+      if (!stat.isFile() || stat.nlink !== 1) return false;
+      const canonical = await fs.promises.realpath(target);
+      if (path.relative(root, canonical) !== path.normalize(key)) return false;
+      await fs.promises.unlink(canonical);
+      return true;
+    } catch (error) {
+      if (error.code !== 'ENOENT') console.warn('[LocalStorage] Delete failed');
       return false;
     }
   }

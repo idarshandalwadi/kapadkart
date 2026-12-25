@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { prisma, checkPrismaConnection } from '../config/prisma.js';
-import { uploadSingleImage } from '../middleware/upload.middleware.js';
+import { uploadSingleImage, uploadLimiter } from '../middleware/upload.middleware.js';
 import { storageService } from '../services/storage/index.js';
 import { requireAdmin } from '../middleware/authMiddleware.js';
 import {
@@ -837,6 +837,17 @@ router.post('/', handleCreateTenant);
 const handleUpdateTenant = async (req, res, next) => {
   try {
     const { slug } = req.params;
+
+    // Reject bulk edit payloads
+    if (Array.isArray(req.body) || req.body?.bulk === true) {
+      console.warn('[Admin] Rejected bulk tenant edit attempt', { slug, adminId: req.admin?.id });
+      return res.status(400).json({
+        status: 'error',
+        code: 'BULK_EDIT_NOT_SUPPORTED',
+        message: 'Bulk editing is not supported.'
+      });
+    }
+
     const {
       name,
       businessType,
@@ -889,6 +900,19 @@ const handleUpdateTenant = async (req, res, next) => {
       const normalizedNewEmail = String(owner_email).trim().toLowerCase();
       const normalizedCurrentEmail = String(existingOwner.email).trim().toLowerCase();
       if (normalizedNewEmail !== normalizedCurrentEmail) {
+        console.warn('[Admin] Rejected immutable email change attempt', {
+          tenantId: existingTenant.id,
+          slug,
+          adminId: req.admin?.id
+        });
+        recordActivity({
+          tenantId: existingTenant.id,
+          action: 'email_change_rejected',
+          entityType: 'tenant',
+          entityId: existingTenant.id,
+          summary: `Rejected email change attempt for tenant "${slug}"`,
+          req
+        });
         return res.status(400).json({
           status: 'error',
           code: 'EMAIL_IMMUTABLE',
@@ -1075,7 +1099,7 @@ const handleUpdateTenant = async (req, res, next) => {
 
     // Delete the previous logo from storage when it is cleared or replaced.
     if (logo_url !== undefined && logo_url !== (existingTenant.settings?.logoUrl || '') && existingTenant.settings?.logoUrl) {
-      await storageService.deleteRemoved(existingTenant.settings.logoUrl, logo_url);
+      await storageService.deleteRemoved(existingTenant.settings.logoUrl, logo_url, existingTenant.id);
     }
 
     // 5. Check if status transitioned to 'suspended'
@@ -1491,16 +1515,14 @@ const handleTenantUploadBranding = async (req, res, next) => {
     });
 
     // Update settings logo_url for tenant
-    await prisma.setting.updateMany({
+    await prisma.setting.upsert({
       where: { tenantId: tenant.id },
-      data: {
-        logoUrl: result.url,
-        updatedAt: new Date()
-      }
+      create: { tenantId: tenant.id, logoUrl: result.url },
+      update: { logoUrl: result.url, updatedAt: new Date() }
     });
 
     if (prevSetting?.logoUrl && prevSetting.logoUrl !== result.url) {
-      await storageService.deleteRemoved(prevSetting.logoUrl, result.url);
+      await storageService.deleteRemoved(prevSetting.logoUrl, result.url, tenant.id);
     }
 
     res.status(200).json({
@@ -1512,8 +1534,8 @@ const handleTenantUploadBranding = async (req, res, next) => {
   }
 };
 
-router.post('/tenants/:slug/uploads/branding', uploadSingleImage, handleTenantUploadBranding);
-router.post('/:slug/uploads/branding', uploadSingleImage, handleTenantUploadBranding);
+router.post('/tenants/:slug/uploads/branding', uploadLimiter, uploadSingleImage, handleTenantUploadBranding);
+router.post('/:slug/uploads/branding', uploadLimiter, uploadSingleImage, handleTenantUploadBranding);
 
 /**
  * GET /logs

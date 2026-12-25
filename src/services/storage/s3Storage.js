@@ -1,3 +1,4 @@
+import { isManagedImageKey } from './storageKey.js';
 import path from 'path';
 import { S3Client, PutObjectCommand, DeleteObjectCommand } from '@aws-sdk/client-s3';
 
@@ -59,7 +60,7 @@ export class S3StorageProvider {
    * Delete object from AWS S3
    */
   async deleteFile(key) {
-    if (!key) return false;
+    if (!this.bucket || !isManagedImageKey(key)) return false;
     try {
       const command = new DeleteObjectCommand({
         Bucket: this.bucket,
@@ -67,8 +68,8 @@ export class S3StorageProvider {
       });
       await this.client.send(command);
       return true;
-    } catch (err) {
-      console.warn('[S3Storage] Delete error:', err.message);
+    } catch {
+      console.warn('[Storage] Cloud image deletion failed');
       return false;
     }
   }

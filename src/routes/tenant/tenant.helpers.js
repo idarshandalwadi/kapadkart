@@ -1,3 +1,4 @@
+import { bookingScope, outstanding } from './bookingReturns.js';
 /**
  * KapadKart — Shared Tenant Formatters and Route Helpers
  */
@@ -17,7 +18,8 @@ export function getProductStockInclude(options = {}) {
 
   const bookingWhere = {
     isActive: true,
-    booking: { status: { not: 'cancelled' } },
+    tenantId: options.tenantId,
+    booking: { tenantId: options.tenantId, status: { notIn: ['cancelled', 'returned', 'completed'] } },
     blockStart: { lte: rangeEnd },
     blockEnd: { gte: rangeStart }
   };
@@ -29,13 +31,14 @@ export function getProductStockInclude(options = {}) {
   return {
     saleItems: {
       where: {
-        sale: { status: { not: 'cancelled' } }
+        tenantId: options.tenantId,
+        sale: { tenantId: options.tenantId, status: { not: 'cancelled' } }
       },
       select: { quantity: true, sale: { select: { status: true } } }
     },
     bookingItems: {
       where: bookingWhere,
-      select: { quantity: true, booking: { select: { status: true } } }
+      select: { quantity: true, returns: { where: { tenantId: options.tenantId }, select: { returnedQuantity: true } }, booking: { select: { status: true } } }
     }
   };
 }
@@ -57,7 +60,7 @@ export function formatProduct(p) {
         if (item.booking && String(item.booking.status || '').toLowerCase() === 'cancelled') {
           return sum;
         }
-        return sum + (Number(item.quantity) || 0);
+        return sum + outstanding(item);
       }, 0)
     : (Number(p.rentedQuantity ?? p.rented_quantity ?? p.rented_today) || 0);
 
@@ -70,6 +73,7 @@ export function formatProduct(p) {
     id: p.id,
     product_name: p.productName,
     product_code: p.productCode,
+    barcode: p.barcode || null,
     size: p.size,
     image: p.image,
     image2: p.image2,
@@ -119,6 +123,7 @@ export function formatBookingItem(bi) {
     product: bi.product ? formatProduct(bi.product) : null,
     product_name: bi.product?.productName || null,
     product_code: bi.product?.productCode || null,
+    product_barcode: bi.product?.barcode || null,
     product_image: bi.product?.image || null
   };
 }
@@ -151,6 +156,8 @@ export function formatBooking(b) {
     pickup_date: b.pickupDate,
     return_date: b.returnDate,
     rental_days: b.rentalDays,
+    penalty_total: (b.bookingItems || []).reduce((total, item) =>
+      total + (item.returns || []).reduce((sum, r) => sum + Number(r.totalPenalty || 0), 0), 0),
     security_deposit: b.securityDeposit,
     deposit_paid: Boolean(b.depositPaid ?? b.deposit_paid),
     deposit_collected: (b.depositPaid || b.deposit_paid) ? b.securityDeposit : 0,
@@ -169,13 +176,41 @@ export function formatBooking(b) {
   };
 }
 
+export function formatSaleReturn(r) {
+  if (!r) return null;
+  return {
+    id: r.id,
+    sale_id: r.saleId,
+    sale_item_id: r.saleItemId,
+    product_id: r.productId,
+    returned_quantity: Number(r.returnedQuantity) || 0,
+    refund_amount: Number(r.refundAmount) || 0,
+    refund_method: r.refundMethod || 'cash',
+    condition: r.condition || 'good',
+    damage_verified: Boolean(r.damageVerified),
+    reason: r.reason || null,
+    notes: r.notes || null,
+    returned_at: r.returnedAt,
+    created_by: r.createdBy || null,
+    product_name: r.product?.productName || null,
+    product_code: r.product?.productCode || null
+  };
+}
+
 export function formatSaleItem(si) {
   if (!si) return null;
+  const soldQty = Number(si.quantity) || 0;
+  const returnedQty = Array.isArray(si.returns)
+    ? si.returns.reduce((sum, r) => sum + (Number(r.returnedQuantity) || 0), 0)
+    : (Number(si.returnedQuantity ?? si.returned_quantity) || 0);
+  const returnableQty = Math.max(0, soldQty - returnedQty);
   return {
     id: si.id,
     sale_id: si.saleId,
     product_id: si.productId,
-    quantity: si.quantity,
+    quantity: soldQty,
+    returned_quantity: returnedQty,
+    returnable_quantity: returnableQty,
     unit_price: si.unitPrice,
     discount_amount: si.discountAmount,
     tax_amount: si.taxAmount,
@@ -183,6 +218,7 @@ export function formatSaleItem(si) {
     product: si.product ? formatProduct(si.product) : null,
     product_name: si.product?.productName || null,
     product_code: si.product?.productCode || null,
+    product_barcode: si.product?.barcode || null,
     product_image: si.product?.image || null,
     created_at: si.createdAt
   };
@@ -191,6 +227,8 @@ export function formatSaleItem(si) {
 export function formatSale(s) {
   if (!s) return null;
   const items = (s.saleItems || []).map(formatSaleItem);
+  const returns = Array.isArray(s.saleReturns) ? s.saleReturns.map(formatSaleReturn) : [];
+  const totalRefunded = returns.reduce((sum, r) => sum + (Number(r.refund_amount) || 0), 0);
   const subtotal = items.reduce((sum, it) => sum + (Number(it.total_amount) || 0), 0);
   const netTotal = Number(s.saleTotal ?? s.sale_total ?? 0);
   const paid = Number(s.paidAmount ?? s.paid_amount ?? 0);
@@ -209,11 +247,13 @@ export function formatSale(s) {
     sale_total: s.saleTotal,
     paid_amount: s.paidAmount,
     due_amount: due,
+    total_refunded: totalRefunded,
     notes: s.notes,
     status: s.status,
     created_at: s.createdAt,
     updated_at: s.updatedAt,
-    items
+    items,
+    returns
   };
 }
 
@@ -226,14 +266,7 @@ export function formatSetting(s) {
     logo_url: s.logoUrl,
     favicon_url: s.faviconUrl,
     bill_show_logo: s.billShowLogo,
-    bill_show_gst: s.billShowGst,
-    bill_show_upi: s.billShowUpi,
     bill_show_signature: s.billShowSignature,
-    bill_show_subtotal: s.billShowSubtotal,
-    bill_show_accessories: s.billShowAccessories,
-    bill_show_discount: s.billShowDiscount,
-    bill_show_tax: s.billShowTax,
-    bill_show_security_deposit: s.billShowSecurityDeposit,
     bill_rental_title: s.billRentalTitle,
     bill_sale_title: s.billSaleTitle,
     bill_header_note: s.billHeaderNote,
@@ -560,7 +593,7 @@ export async function queryReturnsSchedule(db, tenantId, query = {}, now = new D
   const limit = Math.min(100, Math.max(1, Number.isFinite(parsedLimit) ? parsedLimit : 30));
   const bookings = await db.booking.findMany({
     where: {
-      tenantId,
+      ...bookingScope(tenantId),
       status: { in: OPEN_RETURN_STATUSES, mode: 'insensitive' },
       ...returnsScheduleWhere(tab, now)
     },

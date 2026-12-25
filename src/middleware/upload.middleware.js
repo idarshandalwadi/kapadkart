@@ -1,6 +1,13 @@
 import multer from 'multer';
 import fs from 'fs';
-import path from 'path';
+import { randomUUID } from 'node:crypto';
+import { rateLimit } from 'express-rate-limit';
+import { detectImageFormat } from '../services/image/imageCompressionService.js';
+
+export const uploadLimiter = rateLimit({
+  windowMs: 60000, limit: 60, keyGenerator: req => String(req.userId),
+  message: { status: 'error', message: 'Too many uploads. Try again shortly.' }
+});
 import { ALLOWED_MIME_TYPES } from '../services/storage/index.js';
 import { IMAGE_CONFIG } from '../config/imageConfig.js';
 
@@ -15,9 +22,7 @@ const storage = multer.diskStorage({
     cb(null, IMAGE_CONFIG.tempDir);
   },
   filename: (req, file, cb) => {
-    const uniqueSuffix = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-    const ext = path.extname(file.originalname) || '';
-    cb(null, `upload-${uniqueSuffix}${ext}`);
+    cb(null, randomUUID());
   }
 });
 
@@ -26,12 +31,13 @@ function fileFilter(req, file, cb) {
   if (ALLOWED_MIME_TYPES.includes(mime)) {
     cb(null, true);
   } else {
-    cb(new Error(`Invalid file type "${file.mimetype}". Supported formats: JPEG, PNG, WEBP, GIF, BMP, TIFF, AVIF, HEIC.`));
+    cb(Object.assign(new Error('Unsupported image'), { code: 'INVALID_IMAGE' }));
   }
 }
 
 // Configurable upload size limit (default 10 MB)
 const limits = {
+  files: 2, fields: 8, fieldSize: 1024,
   fileSize: IMAGE_CONFIG.maxUploadSizeBytes
 };
 
@@ -43,54 +49,34 @@ export const upload = multer({
 
 /**
  * Helper to wrap multer middleware and read disk files into memory buffer
- * while guaranteeing temporary file deletion upon request completion or abort.
+ * then remove temporary files as soon as the buffers are available.
  */
 function createUploadHandler(multerMiddleware) {
   return (req, res, next) => {
     multerMiddleware(req, res, async (err) => {
-      if (err) return next(err);
-
-      const filesToClean = [];
-
+      if (err) {
+        if (err instanceof multer.MulterError || err.code === 'INVALID_IMAGE') {
+          return res.status(err.code === 'LIMIT_FILE_SIZE' ? 413 : 400).json({ status: 'error', message: 'Invalid image or upload limit exceeded' });
+        }
+        return next(err);
+      }
+      const files = req.file ? [req.file] : Object.values(req.files || {}).flat();
       try {
-        if (req.file) {
-          filesToClean.push(req.file.path);
-          req.file.buffer = await fs.promises.readFile(req.file.path);
+        if (req.body?.authKey != null || req.body?.tenantId != null) {
+          return res.status(403).json({ status: 'error', message: 'Storage owner is server assigned' });
         }
-
-        if (req.files) {
-          if (Array.isArray(req.files)) {
-            for (const f of req.files) {
-              filesToClean.push(f.path);
-              f.buffer = await fs.promises.readFile(f.path);
-            }
-          } else {
-            for (const field of Object.keys(req.files)) {
-              for (const f of req.files[field]) {
-                filesToClean.push(f.path);
-                f.buffer = await fs.promises.readFile(f.path);
-              }
-            }
+        for (const file of files) {
+          file.buffer = await fs.promises.readFile(file.path);
+          const format = detectImageFormat(file.buffer);
+          if (!format || file.mimetype.replace('image/jpg', 'image/jpeg') !== 'image/' + format) {
+            return res.status(400).json({ status: 'error', message: 'Invalid image content' });
           }
         }
-
-        // Attach cleanup hook on finish / close
-        const cleanup = () => {
-          for (const filePath of filesToClean) {
-            fs.unlink(filePath, () => {});
-          }
-        };
-
-        res.on('finish', cleanup);
-        res.on('close', cleanup);
-
         next();
       } catch (readErr) {
-        // Cleanup immediately on read error
-        for (const filePath of filesToClean) {
-          fs.unlink(filePath, () => {});
-        }
         next(readErr);
+      } finally {
+        for (const file of files) fs.unlink(file.path, () => {});
       }
     });
   };

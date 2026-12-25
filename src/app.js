@@ -21,6 +21,12 @@ app.use(
   })
 );
 
+// Cover successful responses, authentication failures and parser errors.
+app.use('/api', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  next();
+});
+
 // Cross-Origin Resource Sharing configuration
 app.use(
   cors({
@@ -55,7 +61,13 @@ const uploadsDir = path.resolve(process.cwd(), process.env.LOCAL_UPLOAD_DIR || '
 app.use(
   '/uploads',
   express.static(uploadsDir, {
-    maxAge: '1d',
+    cacheControl: false,
+    setHeaders(res, file) {
+      // Only public product images may be reused after server validation.
+      const key = path.relative(uploadsDir, file).split(path.sep).join('/');
+      const publicImage = /^products\/[\w-]+\/[\w.-]+\.(?:png|jpe?g|webp|avif|gif)$/i.test(key);
+      res.setHeader('Cache-Control', publicImage ? 'public, no-cache' : 'private, no-store');
+    },
     dotfiles: 'deny',
     fallthrough: false
   })

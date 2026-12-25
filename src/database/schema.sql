@@ -92,6 +92,7 @@ CREATE TABLE IF NOT EXISTS app.products (
   tenant_id UUID NOT NULL REFERENCES app.tenants(id) ON DELETE CASCADE,
   product_name VARCHAR(60) NOT NULL,
   product_code VARCHAR(20) NOT NULL,
+  barcode VARCHAR(64),
   size VARCHAR(20) NOT NULL DEFAULT 'FREE',
   image TEXT,
   image2 TEXT,
@@ -116,6 +117,11 @@ CREATE TABLE IF NOT EXISTS app.products (
 );
 
 CREATE INDEX IF NOT EXISTS idx_products_tenant_id ON app.products (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_products_tenant_created ON app.products (tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_products_tenant_qty ON app.products (tenant_id, total_quantity);
+CREATE UNIQUE INDEX IF NOT EXISTS products_tenant_id_barcode_key
+  ON app.products (tenant_id, barcode)
+  WHERE barcode IS NOT NULL AND TRIM(barcode) <> '';
 CREATE INDEX IF NOT EXISTS idx_products_status ON app.products (status);
 CREATE INDEX IF NOT EXISTS idx_products_category ON app.products (category);
 CREATE INDEX IF NOT EXISTS idx_products_brand ON app.products (brand);
@@ -180,6 +186,7 @@ CREATE TABLE IF NOT EXISTS app.bookings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_bookings_tenant_id ON app.bookings (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_bookings_tenant_created ON app.bookings (tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_bookings_status ON app.bookings (status);
 CREATE INDEX IF NOT EXISTS idx_bookings_pickup_date ON app.bookings (pickup_date);
 CREATE INDEX IF NOT EXISTS idx_bookings_return_date ON app.bookings (return_date);
@@ -263,6 +270,7 @@ CREATE TABLE IF NOT EXISTS app.sales (
 );
 
 CREATE INDEX IF NOT EXISTS idx_sales_tenant_id ON app.sales (tenant_id);
+CREATE INDEX IF NOT EXISTS idx_sales_tenant_created ON app.sales (tenant_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sales_status ON app.sales (status);
 CREATE INDEX IF NOT EXISTS idx_sales_phone_number ON app.sales (phone_number);
 
@@ -286,6 +294,58 @@ CREATE TABLE IF NOT EXISTS app.sale_items (
 
 CREATE INDEX IF NOT EXISTS idx_si_tenant_sale ON app.sale_items (tenant_id, sale_id);
 CREATE INDEX IF NOT EXISTS idx_si_tenant_product ON app.sale_items (tenant_id, product_id);
+
+-- ----------------------------------------------------------------------------
+-- SALE RETURNS (CREDIT NOTES / PARTIAL OR FULL RETAIL RETURNS)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS app.sale_returns (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES app.tenants(id) ON DELETE CASCADE,
+  sale_id UUID NOT NULL REFERENCES app.sales(id) ON DELETE CASCADE,
+  sale_item_id UUID NOT NULL REFERENCES app.sale_items(id) ON DELETE CASCADE,
+  product_id UUID NOT NULL REFERENCES app.products(id) ON DELETE RESTRICT,
+  returned_quantity INT NOT NULL CHECK (returned_quantity > 0),
+  refund_amount DECIMAL(10, 2) NOT NULL DEFAULT 0.00,
+  refund_method VARCHAR(30) NOT NULL DEFAULT 'cash',
+  condition VARCHAR(20) NOT NULL DEFAULT 'good',
+  damage_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  reason VARCHAR(255),
+  notes VARCHAR(400),
+  returned_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  created_by VARCHAR(255),
+  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_sr_tenant_sale ON app.sale_returns (tenant_id, sale_id);
+CREATE INDEX IF NOT EXISTS idx_sr_tenant_item ON app.sale_returns (tenant_id, sale_item_id);
+CREATE INDEX IF NOT EXISTS idx_sr_tenant_returned_at ON app.sale_returns (tenant_id, returned_at DESC);
+
+-- ----------------------------------------------------------------------------
+-- PRODUCT INQUIRIES (PUBLIC WHATSAPP SHARE LEADS)
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS app.product_inquiries (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  tenant_id UUID NOT NULL REFERENCES app.tenants(id) ON DELETE CASCADE,
+  product_id UUID NOT NULL REFERENCES app.products(id) ON DELETE CASCADE,
+  product_code VARCHAR(20) NOT NULL,
+  product_name VARCHAR(60) NOT NULL,
+  inquiry_type VARCHAR(10) NOT NULL CHECK (inquiry_type IN ('rent', 'sell')),
+  customer_name VARCHAR(60) NOT NULL,
+  phone_number VARCHAR(20) NOT NULL,
+  address VARCHAR(200) NOT NULL,
+  pickup_date DATE,
+  return_date DATE,
+  quantity INT NOT NULL DEFAULT 1 CHECK (quantity >= 1),
+  notes VARCHAR(400),
+  status VARCHAR(20) NOT NULL DEFAULT 'new',
+  created_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP(6) NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_pi_tenant_created ON app.product_inquiries (tenant_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_pi_tenant_product ON app.product_inquiries (tenant_id, product_id);
+CREATE INDEX IF NOT EXISTS idx_pi_tenant_status ON app.product_inquiries (tenant_id, status);
 
 -- ----------------------------------------------------------------------------
 -- PAYMENTS

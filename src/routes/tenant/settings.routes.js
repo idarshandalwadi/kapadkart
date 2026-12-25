@@ -36,6 +36,45 @@ router.get('/settings', async (req, res, next) => {
 router.put('/settings', async (req, res, next) => {
   try {
     const tenantId = req.tenantId;
+
+    // Reject bulk edit payloads (single-shop settings endpoint only)
+    if (Array.isArray(req.body) || req.body?.bulk === true) {
+      console.warn('[Settings] Rejected bulk edit attempt', { tenantId, userId: req.user?.sub });
+      recordActivity({
+        tenantId,
+        action: 'bulk_edit_rejected',
+        entityType: 'settings',
+        summary: 'Rejected unsupported bulk settings edit request',
+        req
+      });
+      return res.status(400).json({
+        status: 'error',
+        code: 'BULK_EDIT_NOT_SUPPORTED',
+        message: 'Bulk editing is not supported.'
+      });
+    }
+
+    // Reject unsupported email change attempts and log them
+    const attemptedEmail = req.body?.email ?? req.body?.owner_email;
+    if (attemptedEmail !== undefined && attemptedEmail !== null && String(attemptedEmail).trim()) {
+      const currentEmail = String(req.tenantUser?.email || '').trim().toLowerCase();
+      if (String(attemptedEmail).trim().toLowerCase() !== currentEmail) {
+        console.warn('[Settings] Rejected email change attempt', { tenantId, userId: req.user?.sub });
+        recordActivity({
+          tenantId,
+          action: 'email_change_rejected',
+          entityType: 'settings',
+          summary: 'Rejected unsupported email change request via shop settings',
+          req
+        });
+        return res.status(400).json({
+          status: 'error',
+          code: 'EMAIL_CHANGE_NOT_SUPPORTED',
+          message: 'Email address cannot be changed.'
+        });
+      }
+    }
+
     const {
       company_name,
       page_title,
@@ -60,11 +99,6 @@ router.put('/settings', async (req, res, next) => {
 
     let updated;
     if (existing) {
-      // Delete the previous logo from storage when it is cleared or replaced.
-      if (logo_url !== undefined && logo_url !== existing.logoUrl && existing.logoUrl) {
-        await storageService.deleteRemoved(existing.logoUrl, logo_url);
-      }
-
       updated = await prisma.setting.update({
         where: { id: existing.id },
         data: {
@@ -107,6 +141,10 @@ router.put('/settings', async (req, res, next) => {
           termsAndConditions: terms_and_conditions || ''
         }
       });
+    }
+
+    if (logo_url !== undefined && existing?.logoUrl) {
+      await storageService.deleteRemoved(existing.logoUrl, updated.logoUrl, tenantId);
     }
 
     recordActivity({

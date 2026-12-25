@@ -62,6 +62,8 @@ model Tenant {
   bookingReturns   BookingReturn[]
   sales            Sale[]
   saleItems        SaleItem[]
+  saleReturns      SaleReturn[]
+  productInquiries ProductInquiry[]
   payments         Payment[]
   activityLogs     ActivityLog[]
   emailLogs        EmailLog[]
@@ -107,6 +109,7 @@ model Product {
   tenantId         String   @map("tenant_id") @db.Uuid
   productName      String   @map("product_name") @db.VarChar(60)
   productCode      String   @map("product_code") @db.VarChar(20)
+  barcode          String?  @db.VarChar(64)
   size             String   @default("FREE") @db.VarChar(20)
   image            String?  @db.Text
   image2           String?  @db.Text
@@ -118,6 +121,9 @@ model Product {
   dailyRent        Decimal  @default(0.00) @map("daily_rent") @db.Decimal(10, 2)
   salePrice        Decimal  @default(0.00) @map("sale_price") @db.Decimal(10, 2)
   totalQuantity    Int      @default(0) @map("total_quantity")
+  damagedQuantity  Int      @default(0) @map("damaged_quantity")
+  soldQuantity     Int      @default(0) @map("sold_quantity")
+  rentedQuantity   Int      @default(0) @map("rented_quantity")
   availabilityType String   @default("rent") @map("availability_type") @db.VarChar(20)
   description      String?  @db.Text
   status           String   @default("Available") @db.VarChar(20)
@@ -128,8 +134,12 @@ model Product {
   inventoryLogs    ProductInventoryLog[]
   bookingItems     BookingItem[]
   saleItems        SaleItem[]
+  saleReturns      SaleReturn[]
+  productInquiries ProductInquiry[]
 
   @@unique([tenantId, productCode], map: "products_tenant_id_product_code_key")
+  @@index([tenantId, createdAt(sort: Desc)], map: "idx_products_tenant_created")
+  @@index([tenantId, totalQuantity], map: "idx_products_tenant_qty")
   @@map("products")
   @@schema("app")
 }
@@ -264,6 +274,7 @@ model Sale {
 
   tenant         Tenant     @relation(fields: [tenantId], references: [id], onDelete: Cascade)
   saleItems      SaleItem[]
+  saleReturns    SaleReturn[]
   payments       Payment[]
 
   @@unique([tenantId, billNo], map: "sales_tenant_id_bill_no_key")
@@ -285,11 +296,70 @@ model SaleItem {
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamp(6)
   updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamp(6)
 
-  tenant         Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
-  sale           Sale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
-  product        Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  tenant         Tenant       @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale           Sale         @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  product        Product      @relation(fields: [productId], references: [id], onDelete: Restrict)
+  returns        SaleReturn[]
 
   @@map("sale_items")
+  @@schema("app")
+}
+
+model SaleReturn {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId         String   @map("tenant_id") @db.Uuid
+  saleId           String   @map("sale_id") @db.Uuid
+  saleItemId       String   @map("sale_item_id") @db.Uuid
+  productId        String   @map("product_id") @db.Uuid
+  returnedQuantity Int      @map("returned_quantity")
+  refundAmount     Decimal  @default(0.00) @map("refund_amount") @db.Decimal(10, 2)
+  refundMethod     String   @default("cash") @map("refund_method") @db.VarChar(30)
+  condition        String   @default("good") @db.VarChar(20)
+  damageVerified   Boolean  @default(false) @map("damage_verified")
+  reason           String?  @db.VarChar(255)
+  notes            String?  @db.VarChar(400)
+  returnedAt       DateTime @default(now()) @map("returned_at") @db.Timestamp(6)
+  createdBy        String?  @map("created_by") @db.VarChar(255)
+  createdAt        DateTime @default(now()) @map("created_at") @db.Timestamp(6)
+  updatedAt        DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamp(6)
+
+  tenant           Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  sale             Sale     @relation(fields: [saleId], references: [id], onDelete: Cascade)
+  saleItem         SaleItem @relation(fields: [saleItemId], references: [id], onDelete: Cascade)
+  product          Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+  @@index([tenantId, saleId], map: "idx_sr_tenant_sale")
+  @@index([tenantId, saleItemId], map: "idx_sr_tenant_item")
+  @@index([tenantId, returnedAt(sort: Desc)], map: "idx_sr_tenant_returned_at")
+  @@map("sale_returns")
+  @@schema("app")
+}
+
+model ProductInquiry {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  tenantId     String    @map("tenant_id") @db.Uuid
+  productId    String    @map("product_id") @db.Uuid
+  productCode  String    @map("product_code") @db.VarChar(20)
+  productName  String    @map("product_name") @db.VarChar(60)
+  inquiryType  String    @map("inquiry_type") @db.VarChar(10)
+  customerName String    @map("customer_name") @db.VarChar(60)
+  phoneNumber  String    @map("phone_number") @db.VarChar(20)
+  address      String    @db.VarChar(200)
+  pickupDate   DateTime? @map("pickup_date") @db.Date
+  returnDate   DateTime? @map("return_date") @db.Date
+  quantity     Int       @default(1)
+  notes        String?   @db.VarChar(400)
+  status       String    @default("new") @db.VarChar(20)
+  createdAt    DateTime  @default(now()) @map("created_at") @db.Timestamp(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamp(6)
+
+  tenant       Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  product      Product   @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt(sort: Desc)], map: "idx_pi_tenant_created")
+  @@index([tenantId, productId], map: "idx_pi_tenant_product")
+  @@index([tenantId, status], map: "idx_pi_tenant_status")
+  @@map("product_inquiries")
   @@schema("app")
 }
 

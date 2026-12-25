@@ -1,3 +1,4 @@
+import { bookingScope } from './bookingReturns.js';
 import { Router } from "express";
 import { prisma } from "../../config/prisma.js";
 import { formatActivityLog } from "../../services/activity/activityService.js";
@@ -132,7 +133,7 @@ router.get('/sales-reports', async (req, res, next) => {
     }
 
     // 3. Bookings History Table with search, date range, sort, pagination
-    const where = { tenantId };
+    const where = bookingScope(tenantId);
     if (status && status !== 'all') {
       where.status = { equals: status, mode: 'insensitive' };
     }
@@ -380,9 +381,10 @@ router.get('/performance', async (req, res, next) => {
       include: {
         bookingItems: {
           where: {
-            isActive: true,
+            tenantId,
             ...(hasDateFilter ? { createdAt: dateFilter } : {}),
             booking: {
+              tenantId,
               status: { notIn: ['cancelled', 'CANCELLED'] }
             }
           },
@@ -396,8 +398,10 @@ router.get('/performance', async (req, res, next) => {
         },
         saleItems: {
           where: {
+            tenantId,
             ...(hasDateFilter ? { createdAt: dateFilter } : {}),
             sale: {
+              tenantId,
               status: { notIn: ['cancelled', 'CANCELLED'] }
             }
           },

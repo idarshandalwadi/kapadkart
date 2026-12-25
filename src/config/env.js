@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
@@ -14,6 +15,21 @@ const envPaths = [
 for (const envPath of envPaths) {
   dotenv.config({ path: envPath });
 }
+
+// Reject the retired source default and both old example values without
+// retaining any of them as usable signing keys.
+const retiredJwtFingerprints = new Set([
+  '5926af0249942fe6851a4e93697cdeb025003769814c3cc9952e012389ab773f',
+  '2a07c9dffa8b0bb51e6a6e21189753daffa6b3e8d45d68ecea90461ad338b4ce',
+  '54fdb3153e08f9b509efcc482cb0e6d9a5f3553b10e3476185efaebd4ce9ed8f'
+]);
+
+const jwtSecret = z.string().refine(value => {
+  if (value !== value.trim() || Buffer.byteLength(value, 'utf8') < 32) return false;
+  if (/^(?:change[-_ ]?me|replace[-_ ]?me|your[-_ ](?:jwt|secret)|placeholder|example[-_ ])/i.test(value)) return false;
+  if (new Set(value).size === 1) return false;
+  return !retiredJwtFingerprints.has(createHash('sha256').update(value).digest('hex'));
+}, 'Set JWT_SECRET to an independently generated secret of at least 32 bytes.');
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
@@ -34,7 +50,7 @@ const envSchema = z.object({
   LOCAL_DB_NAME: z.string().default('kapadkart'),
 
   // JWT Cryptographic Authentication Configuration
-  JWT_SECRET: z.string().min(16).default('kapadkart_super_secure_jwt_secret_key_2026_dev_prod'),
+  JWT_SECRET: jwtSecret,
   JWT_EXPIRES_IN: z.string().default('24h'),
   JWT_ADMIN_EXPIRES_IN: z.string().default('8h'),
 
@@ -83,7 +99,13 @@ const parsed = envSchema.safeParse(process.env);
 
 if (!parsed.success) {
   console.error('Invalid backend environment configuration:');
-  console.error(JSON.stringify(parsed.error.format(), null, 2));
+  for (const issue of parsed.error.issues) {
+    // Only report field names and safe guidance, never configuration values.
+    const field = issue.path.join('.');
+    console.error(field === 'JWT_SECRET'
+      ? 'JWT_SECRET is required. Supply a private random secret of at least 32 bytes.'
+      : field + ' is missing or invalid.');
+  }
   process.exit(1);
 }
 

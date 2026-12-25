@@ -1,3 +1,5 @@
+import { storageService } from '../storage/index.js';
+import { readInvoiceImage } from '../storage/invoiceImage.js';
 import PDFDocument from 'pdfkit';
 import QRCode from 'qrcode';
 import fs from 'fs';
@@ -119,78 +121,6 @@ function parseProductImages(imageField) {
 }
 
 /**
- * Safe resolve of image buffer from local file system or remote URL
- */
-async function resolveImageBuffer(imgUrlOrPath) {
-  if (!imgUrlOrPath || typeof imgUrlOrPath !== 'string') return null;
-
-  let cleanPath = imgUrlOrPath.trim();
-  if (cleanPath.startsWith('http://') || cleanPath.startsWith('https://')) {
-    try {
-      const parsed = new URL(cleanPath);
-      if (parsed.pathname.startsWith('/uploads/')) {
-        cleanPath = parsed.pathname;
-      }
-    } catch (_) {}
-  }
-
-  let rawBuffer = null;
-
-  // 1. Local disk uploads
-  if (cleanPath.startsWith('/uploads/') || cleanPath.startsWith('uploads/')) {
-    const rel = cleanPath.replace(/^\/?uploads\/?/, '');
-    const uploadsDir = path.resolve(process.cwd(), process.env.LOCAL_UPLOAD_DIR || 'uploads');
-    const localFile = path.resolve(uploadsDir, rel);
-    if (fs.existsSync(localFile)) {
-      try {
-        rawBuffer = fs.readFileSync(localFile);
-      } catch (err) {
-        console.warn(`[PDFKit] Failed to read local file ${localFile}:`, err.message);
-      }
-    }
-  }
-
-  // 2. Remote HTTP/HTTPS fetch
-  if (!rawBuffer && (cleanPath.startsWith('http://') || cleanPath.startsWith('https://'))) {
-    try {
-      const res = await fetch(cleanPath, { signal: AbortSignal.timeout(4000) });
-      if (res.ok) {
-        const arrBuffer = await res.arrayBuffer();
-        rawBuffer = Buffer.from(arrBuffer);
-      }
-    } catch (err) {
-      console.warn(`[PDFKit] Failed to fetch remote image ${cleanPath}:`, err.message);
-    }
-  }
-
-  if (!rawBuffer) return null;
-
-  // 3. Check if image is WebP (PDFKit only decodes JPEG & PNG natively)
-  // Convert WebP buffer to PNG so PDFKit renders crisp logos and product pictures
-  if (
-    rawBuffer.length > 12 &&
-    rawBuffer[0] === 0x52 &&
-    rawBuffer[1] === 0x49 &&
-    rawBuffer[2] === 0x46 &&
-    rawBuffer[3] === 0x46 &&
-    rawBuffer[8] === 0x57 &&
-    rawBuffer[9] === 0x45 &&
-    rawBuffer[10] === 0x42 &&
-    rawBuffer[11] === 0x50
-  ) {
-    try {
-      const sharp = (await import('sharp')).default;
-      return await sharp(rawBuffer).png().toBuffer();
-    } catch (webpErr) {
-      console.warn('[PDFKit] WebP to PNG conversion failed:', webpErr.message);
-      return rawBuffer;
-    }
-  }
-
-  return rawBuffer;
-}
-
-/**
  * Generate a complete Bill PDF using PDFKit strictly and return Buffer.
  *
  * @param {Object} options
@@ -200,7 +130,7 @@ async function resolveImageBuffer(imgUrlOrPath) {
  * @param {string|null} [options.token] - Public share token for digital link
  * @returns {Promise<Buffer>}
  */
-export async function generateBillPdfBuffer({ record, type = 'sale', settings = {}, token = null }) {
+export async function generateBillPdfBuffer({ imageOwners, record, type = 'sale', settings = {}, token = null }) {
   return new Promise(async (resolve, reject) => {
     try {
       const isBooking = type === 'booking';
@@ -239,6 +169,14 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
   const pageWidth = doc.page.width;
   const pageHeight = doc.page.height;
   const contentWidth = pageWidth - margin * 2;
+  const bottomContentLimit = pageHeight - 62;
+
+  function addInvoicePage() {
+    doc.addPage({ size: 'A4', margin });
+    doc.x = margin;
+    doc.y = margin;
+    y = margin;
+  }
 
   // --------------------------------------------------------------------------
   // PAGE 1: INVOICE DETAILS (Styled identically to direct browser print)
@@ -249,7 +187,7 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
   const showLogo = settings?.bill_show_logo !== false && settings?.billShowLogo !== false;
   let logoBuffer = null;
   if (showLogo && logoUrl) {
-    logoBuffer = await resolveImageBuffer(logoUrl);
+    logoBuffer = await readInvoiceImage(storageService, logoUrl, imageOwners);
   }
 
   let y = margin;
@@ -429,10 +367,10 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
     const rate = isBooking ? (item.unit_rent ?? item.unitRent ?? 0) : (item.unit_price ?? item.unitPrice ?? 0);
     const lineTotal = item.total_amount ?? item.totalAmount ?? (qty * rate);
 
-    const rowY = y;
-    doc.font(fontRegular).fontSize(7.4).fillColor('#111111')
-      .text(itemText, colX.item, rowY + 3, { width: colX.itemWidth, lineGap: 1.5 });
-    let itemEndY = doc.y;
+    const nameHeight = doc.font(fontRegular).fontSize(7.4).heightOfString(itemText, {
+      width: colX.itemWidth,
+      lineGap: 1.5
+    });
 
     const acc = (item.accessories && typeof item.accessories === 'object') ? item.accessories : item;
     const accEntries = [];
@@ -441,6 +379,19 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
     if (acc.sol) accEntries.push({ label: 'Sholl', val: String(acc.sol) });
     if (acc.mojdi && acc.mojdi !== 'N/A') accEntries.push({ label: 'Mojdi', val: String(acc.mojdi) });
     if (acc.other_items || acc.otherItems) accEntries.push({ label: 'Other', val: String(acc.other_items || acc.otherItems) });
+
+    // Conservative row height estimate to decide whether to break before drawing
+    const estimatedAccHeight = accEntries.length > 0 ? 14 : 0;
+    const estimatedRowHeight = Math.max(nameHeight + estimatedAccHeight + 6, 16);
+    if (y + estimatedRowHeight > bottomContentLimit) {
+      addInvoicePage();
+      y = drawTableHeader(y);
+    }
+
+    const rowY = y;
+    doc.font(fontRegular).fontSize(7.4).fillColor('#111111')
+      .text(itemText, colX.item, rowY + 3, { width: colX.itemWidth, lineGap: 1.5 });
+    let itemEndY = doc.y;
 
     if (accEntries.length > 0) {
       let curX = colX.item;
@@ -550,7 +501,12 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
     ? Math.max(0, rawDue)
     : Math.max(0, baseRentalTotal - paid);
 
-  y += 28;
+  const estimatedSummaryHeight = 28 + 14 + 9 + (9 * 13) + 8;
+  if (y + estimatedSummaryHeight > bottomContentLimit) {
+    addInvoicePage();
+  } else {
+    y += 28;
+  }
   // Full-width divider line above Payment Summary
   doc.strokeColor('#CCCCCC').lineWidth(1).moveTo(margin, y).lineTo(margin + contentWidth, y).stroke();
   y += 14;
@@ -562,12 +518,16 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
 
   let rowY = y;
   function drawSummaryRow({ label, value, color = '#111111', isBold = false, isFinal = false, isDue = false, hasBorder = true }) {
+    if (rowY + 14 > bottomContentLimit) {
+      addInvoicePage();
+      rowY = y;
+    }
     const fontSize = (isFinal || isDue) ? 8.8 : 7.8;
     const labelFont = (isBold || isFinal || isDue) ? fontBold : fontRegular;
     const valFont = (isBold || isFinal || isDue) ? fontBold : fontRegular;
 
-    doc.font(labelFont).fontSize(fontSize).fillColor(color).text(label, panelX, rowY + 2);
-    doc.font(valFont).fontSize(fontSize).fillColor(color).text(value, panelX, rowY + 2, { width: panelWidth, align: 'right' });
+    doc.font(labelFont).fontSize(fontSize).fillColor(color).text(label, panelX, rowY + 2, { lineBreak: false });
+    doc.font(valFont).fontSize(fontSize).fillColor(color).text(value, panelX, rowY + 2, { width: panelWidth, align: 'right', lineBreak: false });
     rowY += 13;
     if (hasBorder) {
       doc.strokeColor('#DDDDDD').lineWidth(0.5).moveTo(panelX, rowY).lineTo(panelX + panelWidth, rowY).stroke();
@@ -738,27 +698,61 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
     y = noteBoxY + 30;
   }
 
-  // 6. Notes & Terms & Conditions
+  // 6. Notes & Terms & Conditions (with measured height checks to prevent overflow blank pages)
+  function drawTextBlock(heading, text, fontSize, lineGap, color, bottomGap = 6) {
+    if (!text) return;
+    const lines = String(text).split(/\r?\n/);
+    const headingHeight = heading ? 8 : 0;
+
+    doc.font(fontRegular).fontSize(fontSize);
+    const totalHeight = headingHeight + doc.heightOfString(String(text), { width: contentWidth, lineGap }) + bottomGap;
+
+    if (y + totalHeight <= bottomContentLimit) {
+      if (heading) {
+        doc.font(fontBold).fontSize(6.4).fillColor('#444444').text(heading, margin, y, { lineBreak: false });
+        y += 8;
+      }
+      doc.font(fontRegular).fontSize(fontSize).fillColor(color).text(String(text), margin, y, { width: contentWidth, lineGap });
+      y = doc.y + bottomGap;
+      return;
+    }
+
+    // If the whole block doesn't fit in the remaining space on this page,
+    // move to a new page if there is already content above, then render line by line.
+    if (y > margin + 20) {
+      addInvoicePage();
+    }
+    if (heading) {
+      doc.font(fontBold).fontSize(6.4).fillColor('#444444').text(heading, margin, y, { lineBreak: false });
+      y += 8;
+    }
+    doc.font(fontRegular).fontSize(fontSize).fillColor(color);
+    for (const line of lines) {
+      const lineText = line === '' ? ' ' : line;
+      const h = doc.heightOfString(lineText, { width: contentWidth, lineGap });
+      if (y + h > bottomContentLimit) {
+        addInvoicePage();
+        doc.font(fontRegular).fontSize(fontSize).fillColor(color);
+      }
+      doc.text(lineText, margin, y, { width: contentWidth, lineGap });
+      y = doc.y;
+    }
+    y += bottomGap;
+  }
+
   const notes = record?.notes || '';
-  if (notes && y < pageHeight - 80) {
-    doc.font(fontBold).fontSize(6.4).fillColor('#444444').text('NOTES', margin, y);
-    y += 8;
-    doc.font(fontRegular).fontSize(7.2).fillColor('#333333').text(notes, margin, y, { width: contentWidth, lineGap: 1.5 });
-    y = doc.y + 6;
+  if (notes) {
+    drawTextBlock('NOTES', notes, 7.2, 1.5, '#333333', 6);
   }
 
   const terms = settings?.terms_and_conditions || settings?.termsAndConditions || '';
-  if (terms && y < pageHeight - 75) {
-    doc.font(fontBold).fontSize(6.4).fillColor('#444444').text('TERMS & CONDITIONS', margin, y);
-    y += 8;
-    doc.font(fontRegular).fontSize(6.8).fillColor('#333333').text(terms, margin, y, { width: contentWidth, lineGap: 2.2 });
-    y = doc.y + 6;
+  if (terms) {
+    drawTextBlock('TERMS & CONDITIONS', terms, 6.8, 2.2, '#333333', 6);
   }
 
   const footerNote = settings?.bill_footer_note || settings?.billFooterNote;
-  if (footerNote && y < pageHeight - 75) {
-    doc.font(fontRegular).fontSize(6.8).fillColor('#555555').text(footerNote, margin, y, { width: contentWidth, lineGap: 1.5 });
-    y = doc.y + 6;
+  if (footerNote) {
+    drawTextBlock(null, footerNote, 6.8, 1.5, '#555555', 6);
   }
 
   // 7. Thank you & Authorized Signatory
@@ -813,22 +807,29 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
   }
 
   if (productsWithImages.length > 0) {
-    const resolvedImages = await Promise.all(
-      productsWithImages.map(async (p) => {
-        const buffer = await resolveImageBuffer(p.imageUrl);
-        return { ...p, buffer };
-      })
-    );
-
+    // Bound concurrent image decoding and retained gallery buffers per invoice.
+    const validImages = [];
+    let remainingBytes = 32 * 1024 * 1024;
+    const deadline = Date.now() + 15000;
+    for (let i = 0; i < productsWithImages.length && Date.now() < deadline; i += 4) {
+      const batch = await Promise.all(productsWithImages.slice(i, i + 4).map(async p => ({
+        ...p, buffer: await readInvoiceImage(storageService, p.imageUrl, imageOwners)
+      })));
+      for (const item of batch) {
+        if (!item.buffer || item.buffer.length > remainingBytes) continue;
+        remainingBytes -= item.buffer.length;
+        validImages.push(item);
+      }
+    }
     const ITEMS_PER_PAGE = 4;
-    const totalPages = Math.ceil(resolvedImages.length / ITEMS_PER_PAGE);
+    const totalPages = Math.ceil(validImages.length / ITEMS_PER_PAGE);
 
     for (let pageIdx = 0; pageIdx < totalPages; pageIdx++) {
       doc.addPage({ size: 'A4', margin: 24 });
       doc.x = margin;
       doc.y = margin;
 
-      const pageItems = resolvedImages.slice(pageIdx * ITEMS_PER_PAGE, (pageIdx + 1) * ITEMS_PER_PAGE);
+      const pageItems = validImages.slice(pageIdx * ITEMS_PER_PAGE, (pageIdx + 1) * ITEMS_PER_PAGE);
 
       // Gallery Page Header
       let pageY = margin;
@@ -887,11 +888,11 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
         // Caption: Product name and Product code
         const captionY = cardY + imgHeight + 9;
         doc.font(fontBold).fontSize(8).fillColor('#1E293B')
-          .text(item.name, cardX + 6, captionY, { width: cardWidth - 12, align: 'center', ellipsis: true });
+          .text(item.name, cardX + 6, captionY, { width: cardWidth - 12, height: 11, align: 'center', ellipsis: true, lineBreak: false });
 
         if (item.code) {
           doc.font(fontRegular).fontSize(6.8).fillColor('#475569')
-            .text(`Code: ${item.code}`, cardX + 6, captionY + 11, { width: cardWidth - 12, align: 'center' });
+            .text(`Code: ${item.code}`, cardX + 6, captionY + 11, { width: cardWidth - 12, align: 'center', lineBreak: false });
         }
       }
     }
@@ -977,6 +978,7 @@ export async function generateBillPdfBuffer({ record, type = 'sale', settings = 
  * @param {import('express').Response} options.res - HTTP response stream
  */
 export async function streamBillPdf({
+  imageOwners,
   record,
   type = 'sale',
   settings = {},
@@ -985,7 +987,7 @@ export async function streamBillPdf({
   disposition = 'attachment',
   res
 }) {
-  const pdfBuffer = await generateBillPdfBuffer({ record, type, settings, token });
+  const pdfBuffer = await generateBillPdfBuffer({ imageOwners, record, type, settings, token });
 
   if (!res.headersSent) {
     const safeAscii = String(fileName || 'Invoice.pdf').replace(/[^\x20-\x7E]/g, '_');

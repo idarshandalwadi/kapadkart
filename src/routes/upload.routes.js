@@ -1,57 +1,34 @@
 import { Router } from 'express';
-import { uploadSingleImage, uploadDualProductImages } from '../middleware/upload.middleware.js';
+import { uploadSingleImage, uploadDualProductImages, uploadLimiter } from '../middleware/upload.middleware.js';
 import { storageService } from '../services/storage/index.js';
-import { verifyToken, isTokenRevoked } from '../utils/token.js';
-import { AUTH_COOKIE_NAME } from '../utils/cookie.js';
+import { authenticateToken } from '../middleware/authMiddleware.js';
+import { prisma } from '../config/prisma.js';
 
 const router = Router();
 
-/**
- * Tenant or Admin Auth context resolver for file uploads
- */
-async function resolveUploadContext(req, res, next) {
+router.use(authenticateToken, uploadLimiter, async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization || '';
-    let token = req.cookies?.[AUTH_COOKIE_NAME] || req.cookies?.token || '';
-    if (!token && authHeader) {
-      token = authHeader.replace(/^Bearer\s+/i, '').trim();
-    }
-
-    if (token) {
-      let payload;
-      try {
-        payload = verifyToken(token);
-      } catch (err) {
-        return res.status(401).json({
-          status: 'error',
-          message: 'Invalid or expired upload authorization token'
-        });
-      }
-
-      const revoked = await isTokenRevoked(payload.jti);
-      if (revoked) {
-        return res.status(401).json({
-          status: 'error',
-          message: 'Revoked authorization token'
-        });
-      }
-
-      req.user = payload;
-      req.authKey = payload.auth_key;
-      req.tenantId = payload.tenant_id;
-      req.tenantSlug = payload.tenant_slug;
-      req.isAdmin = payload.role === 'platform_admin';
-    }
-
-    if (!req.authKey) {
-      req.authKey = req.body?.authKey || req.query?.authKey || req.body?.tenantId || req.query?.tenantId || 'common';
-    }
-
+    const denied = () => res.status(403).json({ status: 'error', message: 'Upload scope denied' });
+    if (!req.userId || !req.jti || req.query.authKey != null || req.query.tenantId != null) return denied();
+    if (req.isAdmin) {
+      const admin = await prisma.platformAdmin.findUnique({ where: { id: req.userId }, select: { authKey: true } });
+      req.authKey = admin?.authKey;
+    } else if (req.role === 'tenant_user' && req.tenantId) {
+      const user = await prisma.user.findUnique({
+        where: { id: req.userId },
+        select: { tenant: { select: { id: true, authKey: true, slug: true, status: true } } }
+      });
+      const shop = user?.tenant;
+      const slug = req.headers['x-tenant-slug'];
+      if (!shop || shop.id !== req.tenantId || shop.status !== 'active' ||
+          (slug && slug.toLowerCase() !== shop.slug.toLowerCase())) return denied();
+      req.authKey = shop.authKey;
+    } else return denied();
+    if (!storageService.validOwner(req.authKey)) return denied();
+    req.deletionScope = req.isAdmin ? { adminId: req.userId } : { tenantId: req.tenantId };
     next();
-  } catch (err) {
-    next(err);
-  }
-}
+  } catch (err) { next(err); }
+});
 
 /**
  * Handle single image upload (used for /image and /:category)
@@ -63,8 +40,11 @@ async function handleSingleUpload(req, res, next) {
     }
 
     const folder = req.params.category || req.body.folder || req.query.folder || 'images';
-    const authKey = req.authKey || 'common';
+    const authKey = req.authKey;
 
+    if (!storageService.validFolder(folder)) {
+      return res.status(400).json({ status: 'error', message: 'Invalid image category' });
+    }
     const result = await storageService.upload({
       buffer: req.file.buffer,
       mimetype: req.file.mimetype,
@@ -86,22 +66,18 @@ async function handleSingleUpload(req, res, next) {
  * POST /api/v1/upload/image
  * Generic single image upload (for logos, banners, etc.)
  */
-router.post('/image', resolveUploadContext, uploadSingleImage, handleSingleUpload);
+router.post('/image', uploadSingleImage, handleSingleUpload);
 
 /**
  * POST /api/v1/upload/product-images
  * Upload 2 images per product (primary and secondary)
  */
-router.post('/product-images', resolveUploadContext, uploadDualProductImages, async (req, res, next) => {
+router.post('/product-images', uploadDualProductImages, async (req, res, next) => {
+  const response = { image: null, image2: null };
   try {
     const files = req.files || {};
-    const authKey = req.authKey || 'common';
+    const authKey = req.authKey;
     const folder = 'products';
-
-    const response = {
-      image: null,
-      image2: null
-    };
 
     if (files.image && files.image[0]) {
       const primaryFile = files.image[0];
@@ -134,6 +110,11 @@ router.post('/product-images', resolveUploadContext, uploadDualProductImages, as
       data: response
     });
   } catch (error) {
+    // A failed second upload must not leave the first file orphaned.
+    if (response.image?.key && !response.image2) {
+      await storageService.deleteUnused(response.image.key, req.deletionScope)
+        .catch(() => console.warn('[Upload] Partial upload cleanup failed'));
+    }
     next(error);
   }
 });
@@ -143,24 +124,17 @@ router.post('/product-images', resolveUploadContext, uploadDualProductImages, as
  * Delete one object that belongs to the signed-in shop.
  * Used when an upload is removed before it is saved on a record.
  */
-router.post('/remove', resolveUploadContext, async (req, res, next) => {
+router.post('/remove', async (req, res, next) => {
   try {
-    if (!req.user) {
-      return res.status(401).json({ status: 'error', message: 'Authentication is required to delete an image' });
-    }
-
     const key = storageService.extractKey(req.body?.url || req.body?.key || '');
     if (!key || !/^(products|logos|branding|images|general)\//i.test(key)) {
       return res.status(400).json({ status: 'error', message: 'That image cannot be deleted' });
     }
 
-    const ownerKey = String(req.authKey || '').trim();
-    const keyOwner = key.split('/')[1] || '';
-    if (req.user.role !== 'platform_admin' && (!ownerKey || keyOwner !== ownerKey)) {
-      return res.status(403).json({ status: 'error', message: 'You can only delete images uploaded for this shop' });
+    if (!storageService.ownedKey(key, req.authKey)) {
+      return res.status(403).json({ status: 'error', message: 'Image ownership mismatch' });
     }
-
-    const deleted = await storageService.delete(key);
+    const deleted = await storageService.deleteUnused(key, req.deletionScope);
     res.status(200).json({
       status: 'success',
       data: { deleted: Boolean(deleted), key }
@@ -172,9 +146,9 @@ router.post('/remove', resolveUploadContext, async (req, res, next) => {
 
 /**
  * POST /api/v1/upload/:category
- * Support categories like /branding, /products, /templates
+ * Support categories like /branding and /products
  */
-router.post('/:category', resolveUploadContext, uploadSingleImage, handleSingleUpload);
+router.post('/:category', uploadSingleImage, handleSingleUpload);
 
 export default router;
     

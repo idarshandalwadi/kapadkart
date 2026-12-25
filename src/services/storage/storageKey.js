@@ -112,3 +112,37 @@ export function storageKeyFromReference(urlOrKey, { bucket = '' } = {}) {
   }
   return cleanRelative || null;
 }
+
+export function isManagedImageKey(key) {
+  if (typeof key !== 'string' || key.length > 512) return false;
+  const [folder, owner, name, ...extra] = key.split('/');
+  return !extra.length && MANAGED_FOLDER.test(folder) && folder === folder.toLowerCase() &&
+    !!owner && owner !== 'common' && /^[a-zA-Z0-9_-]{1,64}$/.test(owner) &&
+    !!name && !PROTECTED_ASSETS.includes(name.toLowerCase()) &&
+    /^[a-z0-9_-]+\.(webp|jpe?g|png|gif|bmp|tiff?|avif|heic|heif)$/i.test(name);
+}
+
+// Match the provider's exact public prefix (including any configured CDN path).
+// The URL is never used as a network destination or passed to the filesystem.
+export function referenceKey(provider, ref) {
+  if (typeof ref !== 'string' || ref.length > 2048) return null;
+  const raw = ref.trim().split(/[?#]/, 1)[0];
+  if (!raw || /[%\\\x00-\x1f]/.test(raw)) return null;
+  const prefixes = [];
+  if (provider.name === 'local') {
+    prefixes.push('/uploads/', 'uploads/', provider.baseUrl + '/uploads/');
+  } else if (provider.publicUrl) {
+    prefixes.push(provider.publicUrl.replace(/\/+$/, '') + '/');
+  }
+  if (provider.name === 'r2') {
+    const host = provider.accountId + '.r2.cloudflarestorage.com/';
+    prefixes.push('https://' + provider.bucket + '.' + host, 'https://' + host + provider.bucket + '/');
+  }
+  if (provider.name === 's3') {
+    const host = 's3.' + provider.region + '.amazonaws.com/';
+    prefixes.push('https://' + provider.bucket + '.' + host, 'https://' + host + provider.bucket + '/');
+  }
+  const prefix = prefixes.find(p => p && raw.startsWith(p));
+  const key = prefix ? raw.slice(prefix.length) : raw;
+  return isManagedImageKey(key) ? key : null;
+}
