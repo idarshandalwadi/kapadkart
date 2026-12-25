@@ -192,62 +192,69 @@ router.get('/provider', (req, res) => {
 });
 
 /**
- * POST /test-connection
- * Validates SMTP transport credentials
+ * GET/POST /test-connection
+ * Validates SMTP transport credentials.
  */
-router.post('/test-connection', async (req, res) => {
-  const customConfig = req.body?.smtpConfig || {};
-  const hasCustom = Boolean(req.body?.smtpConfig);
-  const result = await checkSmtpConnection({
-    host: customConfig.host,
-    port: customConfig.port,
-    secure: hasCustom ? customConfig.secure : undefined,
-    user: hasCustom ? customConfig.user : undefined,
-    pass: hasCustom ? customConfig.pass : undefined
-  });
-
-  if (!result.configured) {
-    return res.status(400).json({
-      status: 'error',
-      message: 'SMTP credentials (user & password) are not configured. Please supply them in .env or settings.',
-      data: {
-        connected: false,
-        configured: false,
-        provider: result.provider,
-        host: result.host,
-        port: result.port,
-        error: result.error
-      }
+async function handleTestConnection(req, res, next) {
+  try {
+    const customConfig = req.body?.smtpConfig || {};
+    const hasCustom = Boolean(req.body?.smtpConfig);
+    const result = await checkSmtpConnection({
+      host: customConfig.host,
+      port: customConfig.port,
+      secure: hasCustom ? customConfig.secure : undefined,
+      user: hasCustom ? customConfig.user : undefined,
+      pass: hasCustom ? customConfig.pass : undefined
     });
-  }
 
-  if (!result.connected) {
-    return res.status(502).json({
-      status: 'error',
-      message: `SMTP verification failed: ${result.error}`,
+    if (!result.configured) {
+      return res.status(400).json({
+        status: 'error',
+        message: 'SMTP credentials (user & password) are not configured. Please supply them in .env or settings.',
+        data: {
+          connected: false,
+          configured: false,
+          provider: result.provider,
+          host: result.host,
+          port: result.port,
+          error: result.error
+        }
+      });
+    }
+
+    if (!result.connected) {
+      return res.status(400).json({
+        status: 'error',
+        message: `SMTP verification failed: ${result.error}`,
+        data: {
+          connected: false,
+          configured: true,
+          provider: result.provider,
+          host: result.host,
+          port: result.port,
+          error: result.error
+        }
+      });
+    }
+
+    return res.status(200).json({
+      status: 'success',
+      message: `SMTP connection to ${result.host}:${result.port} verified successfully!`,
       data: {
-        connected: false,
+        connected: true,
         configured: true,
         provider: result.provider,
         host: result.host,
         port: result.port,
-        error: result.error
+        error: null
       }
     });
+  } catch (error) {
+    next(error);
   }
+}
 
-  return res.status(200).json({
-    status: 'success',
-    message: `SMTP connection to ${result.host}:${result.port} verified successfully!`,
-    data: {
-      connected: true,
-      configured: true,
-      provider: result.provider,
-      host: result.host,
-      port: result.port,
-      error: null
-    }
-  });
-});
+router.get('/test-connection', handleTestConnection);
+router.post('/test-connection', handleTestConnection);
 
 export default router;
