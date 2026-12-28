@@ -64,3 +64,5 @@ Thumbs.db
 # Local VAPT database verification scripts
 /scripts/check-booking-returns.sql
 /scripts/check-sale-ownership.sql
+/.barcode-tests/
+/.public-product-tests/

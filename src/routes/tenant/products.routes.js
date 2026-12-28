@@ -1,3 +1,6 @@
+import { priceRange } from '../../services/products/visibility.js';
+import { createProducts } from '../../services/products/catalog.js';
+import { barcodeReadOnly } from '../../services/products/barcodes.js';
 import { outstanding } from './bookingReturns.js';
 import { listAssetRefs } from '../../services/storage/storageKey.js';
 import { Router } from "express";
@@ -18,6 +21,13 @@ const router = Router();
 router.get('/products', async (req, res, next) => {
   try {
     const tenantId = req.tenantId;
+    const filters = ['search','status','gender','category','brand','color','size','availability_type','stock','sort_by','sort_order','page','limit','low_stock_threshold','in_stock'];
+    if (filters.some(key => req.query[key] != null && (typeof req.query[key] !== 'string' || req.query[key].length > 200)) ||
+        ['page','limit','low_stock_threshold'].some(key => req.query[key] && !(key === 'limit' && req.query.limit === 'all') && !/^[1-9]\d{0,6}$/.test(req.query[key])) ||
+        (req.query.sort_order && !['asc','desc'].includes(req.query.sort_order.toLowerCase())) ||
+        (req.query.in_stock && !['true','false','0','1'].includes(req.query.in_stock))) {
+      return res.status(400).json({ status: 'error', message: 'Invalid product filters.' });
+    }
     const search = req.query.search ? String(req.query.search).trim() : '';
     const status = req.query.status ? String(req.query.status).trim() : '';
     const gender = req.query.gender ? String(req.query.gender).trim() : '';
@@ -33,6 +43,15 @@ router.get('/products', async (req, res, next) => {
     const skip = isAll ? 0 : (page - 1) * limit;
 
     const where = { tenantId };
+    if (!['', 'all', 'available', 'in_stock', 'low_stock', 'out_of_stock', 'alerts', 'damaged'].includes(stock) ||
+        !['', 'all', 'sell', 'sale', 'rent', 'both'].includes(availabilityType)) {
+      return res.status(400).json({ status: 'error', message: 'Invalid stock or product type.' });
+    }
+    const range = priceRange(req.query);
+    if (range) where[availabilityType === 'rent' || req.tenantUser?.business_type === 'RENTAL' ? 'dailyRent' : 'salePrice'] = range;
+    for (const field of ['color', 'size']) {
+      if (req.query[field]) where[field] = { equals: String(req.query[field]).trim(), mode: 'insensitive' };
+    }
     if (status && status !== 'all') {
       where.status = { equals: status, mode: 'insensitive' };
     }
@@ -56,30 +75,38 @@ router.get('/products', async (req, res, next) => {
     }
 
     // Stock level filtering
-    if (stock === 'out_of_stock') {
+    if (stock === 'damaged') {
+      where.damagedQuantity = { gt: 0 };
+    } else if (stock === 'out_of_stock') {
       where.totalQuantity = { lte: 0 };
     } else if (stock === 'low_stock') {
       where.totalQuantity = { gt: 0, lte: lowStockThreshold };
     } else if (stock === 'in_stock') {
       where.totalQuantity = { gt: lowStockThreshold };
     } else if (stock === 'available') {
-      where.status = { notIn: ['Discontinued', 'discontinued'] };
+      where.NOT = { status: { equals: 'Discontinued', mode: 'insensitive' } };
       where.totalQuantity = { gt: 0 };
     } else if (stock === 'alerts') {
       where.totalQuantity = { lte: lowStockThreshold };
     }
 
+    if (['true', '1'].includes(req.query.in_stock)) {
+      where.AND = [{ totalQuantity: { gt: prisma.product.fields.damagedQuantity } }];
+      where.NOT = { status: { equals: 'Discontinued', mode: 'insensitive' } };
+    }
+
     if (search) {
+      const literal = search.replace(/[\\%_]/g, '\\$&');
       where.OR = [
-        { productName: { contains: search, mode: 'insensitive' } },
-        { productCode: { contains: search, mode: 'insensitive' } },
-        { barcode: { contains: search, mode: 'insensitive' } },
-        { brand: { contains: search, mode: 'insensitive' } },
-        { category: { contains: search, mode: 'insensitive' } },
-        { gender: { contains: search, mode: 'insensitive' } },
-        { color: { contains: search, mode: 'insensitive' } },
-        { status: { contains: search, mode: 'insensitive' } },
-        { description: { contains: search, mode: 'insensitive' } }
+        { productName: { contains: literal, mode: 'insensitive' } },
+        { productCode: { contains: literal, mode: 'insensitive' } },
+        { barcode: { contains: literal, mode: 'insensitive' } },
+        { brand: { contains: literal, mode: 'insensitive' } },
+        { category: { contains: literal, mode: 'insensitive' } },
+        { gender: { contains: literal, mode: 'insensitive' } },
+        { color: { contains: literal, mode: 'insensitive' } },
+        { status: { contains: literal, mode: 'insensitive' } },
+        { description: { contains: literal, mode: 'insensitive' } }
       ];
     }
 
@@ -99,6 +126,9 @@ router.get('/products', async (req, res, next) => {
       created_at: 'createdAt',
       id: 'createdAt'
     };
+    if (sortBy && !Object.hasOwn(sortMapping, sortBy)) {
+      return res.status(400).json({ status: 'error', message: 'Invalid product sort.' });
+    }
     const sortField = sortMapping[sortBy] || 'createdAt';
 
     const excludeBookingId = req.query.exclude_booking_id || req.query.excludeBookingId;
@@ -110,6 +140,7 @@ router.get('/products', async (req, res, next) => {
       prisma.$queryRaw`
         SELECT
           COUNT(*)::int AS total,
+          COUNT(*) FILTER (WHERE damaged_quantity > 0)::int AS damaged,
           COUNT(*) FILTER (WHERE total_quantity <= 0)::int AS out_of_stock,
           COUNT(*) FILTER (WHERE total_quantity > 0 AND total_quantity <= ${lowStockThreshold})::int AS low_stock,
           COUNT(*) FILTER (WHERE total_quantity > ${lowStockThreshold})::int AS in_stock
@@ -119,7 +150,7 @@ router.get('/products', async (req, res, next) => {
       prisma.product.count({ where }),
       prisma.product.findMany({
         where,
-        orderBy: { [sortField]: sortOrder },
+        orderBy: [{ [sortField]: sortOrder }, { id: 'asc' }],
         skip,
         take: limit
       })
@@ -202,7 +233,7 @@ router.get('/products', async (req, res, next) => {
         in_stock: countInStock,
         low_stock: countLowStock,
         out_of_stock: countOutOfStock,
-        damaged: 0,
+        damaged: Number(summary.damaged) || 0,
         threshold: lowStockThreshold
       },
       total
@@ -218,145 +249,11 @@ router.get('/products', async (req, res, next) => {
 router.post('/products', async (req, res, next) => {
   try {
     const tenantId = req.tenantId;
-    const businessType = String(req.tenantUser?.business_type || 'SALES_AND_RENTAL').toUpperCase();
-    const {
-      product_name,
-      product_code,
-      barcode = null,
-      size = 'FREE',
-      image = '',
-      image2 = '',
-      category = 'General',
-      brand = null,
-      gender = null,
-      color = '',
-      purchase_price,
-      daily_rent,
-      sale_price,
-      total_quantity,
-      availability_type,
-      description = '',
-      status
-    } = req.body;
-
-    if (listAssetRefs([image, image2]).length > 2) {
-      return res.status(400).json({ status: 'error', message: 'Maximum two images per product' });
+    // Older clients submit null or an empty form field on creation.
+    if (req.body.barcode != null && req.body.barcode !== '') {
+      throw barcodeReadOnly();
     }
-
-    if (!product_name || !product_code) {
-      return res.status(400).json({ status: 'error', message: 'Product name and product code are required' });
-    }
-
-    // Default total quantity to 1 if omitted, empty, or invalid
-    const parsedTotalQty =
-      total_quantity !== undefined && total_quantity !== '' && total_quantity !== null
-        ? Math.max(0, parseInt(total_quantity, 10) || 0)
-        : 1;
-
-    // Default prices to 0 if omitted, empty, or not entered
-    const parsedPurchasePrice =
-      purchase_price !== undefined && purchase_price !== '' && purchase_price !== null
-        ? Math.max(0, Number(purchase_price) || 0)
-        : 0;
-
-    let parsedDailyRent =
-      daily_rent !== undefined && daily_rent !== '' && daily_rent !== null
-        ? Math.max(0, Number(daily_rent) || 0)
-        : 0;
-
-    let parsedSalePrice =
-      sale_price !== undefined && sale_price !== '' && sale_price !== null
-        ? Math.max(0, Number(sale_price) || 0)
-        : 0;
-
-    // Enforce availability based on tenant business type
-    let resolvedAvailability = String(
-      availability_type || (businessType === 'SALES' ? 'sell' : businessType === 'RENTAL' ? 'rent' : 'both')
-    ).toLowerCase();
-    if (businessType === 'RENTAL') {
-      resolvedAvailability = 'rent';
-      parsedSalePrice = 0;
-    } else if (businessType === 'SALES') {
-      resolvedAvailability = 'sell';
-      parsedDailyRent = 0;
-    } else {
-      if (!['rent', 'sell', 'both'].includes(resolvedAvailability)) {
-        resolvedAvailability = 'both';
-      }
-    }
-
-    const cleanBrand = brand ? String(brand).trim() : null;
-    const cleanGender = gender ? String(gender).trim() : null;
-    const cleanStatus = status ? String(status).trim() : 'Available';
-    const cleanBarcode = barcode !== undefined && barcode !== null && String(barcode).trim()
-      ? String(barcode).trim()
-      : null;
-
-    if (cleanBarcode && cleanBarcode.length > 64) {
-      return res.status(400).json({
-        status: 'error',
-        field: 'barcode',
-        message: 'Barcode must be 64 characters or fewer'
-      });
-    }
-
-    const product = await prisma.$transaction(async (tx) => {
-      // 1. Enforce Product Creation Quota Limit
-      const currentTenant = await tx.tenant.findUnique({
-        where: { id: tenantId },
-        select: { maxProducts: true, businessType: true }
-      });
-
-      if (currentTenant?.maxProducts !== null && currentTenant?.maxProducts !== undefined) {
-        const productCount = await tx.product.count({ where: { tenantId } });
-        if (productCount >= currentTenant.maxProducts) {
-          const limitErr = new Error(`Product limit reached (${currentTenant.maxProducts}). Your shop has reached its product limit. Contact your administrator to increase your limit.`);
-          limitErr.statusCode = 403;
-          limitErr.code = 'PRODUCT_LIMIT_REACHED';
-          limitErr.details = { resource: 'products', limit: currentTenant.maxProducts, current: productCount };
-          throw limitErr;
-        }
-      }
-
-      const created = await tx.product.create({
-        data: {
-          tenantId,
-          productName: product_name,
-          productCode: product_code,
-          barcode: cleanBarcode,
-          size: size || 'FREE',
-          image: image || '',
-          image2: image2 || '',
-          category: category || 'General',
-          brand: cleanBrand,
-          gender: cleanGender,
-          color: color || '',
-          purchasePrice: parsedPurchasePrice,
-          dailyRent: parsedDailyRent,
-          salePrice: parsedSalePrice,
-          totalQuantity: parsedTotalQty,
-          availabilityType: resolvedAvailability,
-          description: description || '',
-          status: cleanStatus || 'Available'
-        }
-      });
-
-      // Audit inventory log
-      await tx.productInventoryLog.create({
-        data: {
-          tenantId,
-          productId: created.id,
-          changeType: 'INITIAL_STOCK',
-          quantity: parsedTotalQty,
-          previousQuantity: 0,
-          newQuantity: parsedTotalQty,
-          reason: 'Initial inventory entry',
-          createdBy: req.tenantUser?.email || req.user?.email || 'Tenant User'
-        }
-      });
-
-      return created;
-    });
+    const [product] = await createProducts({ tenantId, rows: [req.body], actor: req.tenantUser?.email || req.user?.email });
 
     recordActivity({
       tenantId,
@@ -510,17 +407,8 @@ router.put('/products/:id', async (req, res, next) => {
       }
     }
 
-    const cleanBarcode = barcode !== undefined
-      ? (barcode !== null && String(barcode).trim() ? String(barcode).trim() : null)
-      : undefined;
-
-    if (cleanBarcode && cleanBarcode.length > 64) {
-      return res.status(400).json({
-        status: 'error',
-        field: 'barcode',
-        message: 'Barcode must be 64 characters or fewer'
-      });
-    }
+    // An unchanged echo from older forms is harmless. Never persist this field.
+    if (barcode !== undefined && barcode !== existing.barcode) throw barcodeReadOnly();
 
     if ((image !== undefined || image2 !== undefined) && listAssetRefs([
       image === undefined ? existing.image : image,
@@ -530,11 +418,10 @@ router.put('/products/:id', async (req, res, next) => {
     }
 
     const updated = await prisma.product.update({
-      where: { id },
+      where: { id, tenantId },
       data: {
         productName: product_name !== undefined ? product_name : undefined,
         productCode: product_code !== undefined ? product_code : undefined,
-        barcode: cleanBarcode,
         size: size !== undefined ? size : undefined,
         image: image !== undefined ? image : undefined,
         image2: image2 !== undefined ? image2 : undefined,

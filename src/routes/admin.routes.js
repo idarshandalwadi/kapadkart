@@ -1,3 +1,5 @@
+import { assignMissing, createProducts } from '../services/products/catalog.js';
+import { recordActivity } from '../services/activity/activityService.js';
 import { Router } from 'express';
 import bcrypt from 'bcryptjs';
 import { prisma, checkPrismaConnection } from '../config/prisma.js';
@@ -21,6 +23,38 @@ router.get('/:slug/branding', handlePublicTenantBranding);
 router.get('/tenants/:slug/branding', handlePublicTenantBranding);
 
 router.use(requireAdmin);
+
+router.post('/:slug/products/import', async (req, res, next) => {
+  try {
+    const products = await createProducts({
+      importSlug: req.params.slug, rows: req.body?.products, actor: req.admin.email
+    });
+    await recordActivity({
+      tenantId: products[0].tenantId, userEmail: req.admin.email, action: 'create', entityType: 'product',
+      summary: 'Platform admin imported ' + products.length + ' products',
+      metadata: { adminId: req.admin.id, productIds: products.map(p => p.id) }
+    });
+    res.status(201).json({ status: 'success', data: products.map(p => ({
+      id: p.id, product_code: p.productCode, barcode: p.barcode
+    })) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+router.post('/:slug/products/assign-missing-barcodes', async (req, res, next) => {
+  try {
+    const { tenantId, assigned, more } = await assignMissing(req.params.slug);
+    await recordActivity({
+      tenantId, userEmail: req.admin.email, action: 'update', entityType: 'product',
+      summary: 'Platform admin assigned ' + assigned + ' missing barcodes',
+      metadata: { adminId: req.admin.id }
+    });
+    res.json({ status: 'success', data: { assigned, more } });
+  } catch (error) {
+    next(error);
+  }
+});
 
 function parseLimitInput(val) {
   if (val === undefined) return undefined;

@@ -1,3 +1,4 @@
+import { catalogQuery, publicWhere, purpose, publicMode } from '../services/products/visibility.js';
 import { outstanding } from './tenant/bookingReturns.js';
 import { Router } from 'express';
 import { z } from 'zod';
@@ -5,10 +6,8 @@ import { prisma } from '../config/prisma.js';
 import { streamBillPdf } from '../services/pdf/billPdfService.js';
 import {
   PUBLIC_PRODUCT_CARD_SELECT,
-  allowedAvailabilityForBusiness,
   formatPublicProduct,
   getSameTenantRecommendations,
-  resolveEffectiveProductMode
 } from '../services/recommendations/productRecommendationService.js';
 
 const router = Router();
@@ -53,10 +52,7 @@ function formatBookingItem(bi) {
   return {
     id: bi.id,
     quantity: bi.quantity,
-    unit_rent: bi.unitRent,
     rental_days: bi.rentalDays,
-    total_amount: bi.totalAmount,
-    accessories: acc,
     choyani: acc.choyani || null,
     pant: acc.pant || null,
     sol: acc.sol || null,
@@ -78,17 +74,6 @@ function formatBooking(b) {
     village_address: b.villageAddress,
     pickup_date: b.pickupDate,
     return_date: b.returnDate,
-    security_deposit: b.securityDeposit,
-    deposit_paid: Boolean(b.depositPaid ?? b.deposit_paid),
-    deposit_collected: (b.depositPaid || b.deposit_paid) ? b.securityDeposit : 0,
-    accessories_price: b.accessoriesPrice,
-    discount_amount: b.discountAmount,
-    tax_rate: b.taxRate,
-    tax_amount: b.taxAmount,
-    rental_total: b.rentalTotal,
-    paid_amount: b.paidAmount,
-    due_amount: b.dueAmount,
-    notes: b.notes,
     status: b.status,
     created_at: b.createdAt,
     items: (b.bookingItems || []).map(formatBookingItem)
@@ -231,7 +216,12 @@ router.get('/bills/:token', async (req, res, next) => {
       data: {
         record: result.record,
         type: result.type,
-        settings: result.settings,
+        settings: result.type === 'booking' ? {
+          company_name: result.settings.company_name,
+          phone_number: result.settings.phoneNumber,
+          logo_url: result.settings.logoUrl,
+          address: result.settings.address
+        } : result.settings,
         expires_at: result.shareToken.expiresAt
       }
     });
@@ -332,44 +322,19 @@ router.get('/products/:tenantSlug/catalog', async (req, res, next) => {
       return res.status(404).json({ status: 'error', message: 'Shop not found' });
     }
 
-    const allowedAvail = allowedAvailabilityForBusiness(tenant.businessType);
-    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-    const limit = Math.min(24, Math.max(1, parseInt(req.query.limit, 10) || 12));
-    const skip = (page - 1) * limit;
-
-    const category = String(req.query.category || '').trim();
-    const brand = String(req.query.brand || '').trim();
-    const color = String(req.query.color || '').trim();
-    const size = String(req.query.size || '').trim();
-    const gender = String(req.query.gender || '').trim();
-    const excludeCode = String(req.query.exclude_code || '').trim();
-
-    const baseWhere = {
-      tenantId: tenant.id,
-      status: { notIn: ['Discontinued', 'discontinued'] },
-      availabilityType: { in: allowedAvail }
-    };
-
-    const where = { ...baseWhere };
-    if (excludeCode) where.productCode = { not: excludeCode };
-    if (category) where.category = { equals: category, mode: 'insensitive' };
-    if (brand) where.brand = { equals: brand, mode: 'insensitive' };
-    if (color) where.color = { equals: color, mode: 'insensitive' };
-    if (size) where.size = { equals: size, mode: 'insensitive' };
-    if (gender) where.gender = { equals: gender, mode: 'insensitive' };
-
+    const { where, baseWhere, page, limit, skip, mode, orderBy } = catalogQuery(tenant, req.query);
     const [total, rows, facets] = await Promise.all([
       prisma.product.count({ where }),
       prisma.product.findMany({
         where,
         select: PUBLIC_PRODUCT_CARD_SELECT,
-        orderBy: { createdAt: 'desc' }, // Latest collection first
+        orderBy,
         skip,
         take: limit
       }),
       prisma.product.findMany({
         where: baseWhere,
-        select: { category: true, brand: true, color: true, size: true, gender: true }
+        select: { category: true, brand: true, color: true, size: true, gender: true, status: true }
       })
     ]);
 
@@ -385,7 +350,7 @@ router.get('/products/:tenantSlug/catalog', async (req, res, next) => {
     res.status(200).json({
       status: 'success',
       data: {
-        items: rows.map((p) => formatPublicProduct(p, tenant.businessType)),
+        items: rows.map((p) => formatPublicProduct(p, tenant.businessType, { requested: mode })).filter(Boolean),
         pagination: {
           page,
           limit,
@@ -397,7 +362,8 @@ router.get('/products/:tenantSlug/catalog', async (req, res, next) => {
           brands: collectUnique('brand'),
           colors: collectUnique('color'),
           sizes: collectUnique('size'),
-          genders: collectUnique('gender')
+          genders: collectUnique('gender'),
+          statuses: collectUnique('status')
         }
       }
     });
@@ -418,11 +384,11 @@ router.get('/products/:tenantSlug/:productCode', async (req, res, next) => {
     }
 
     const code = String(req.params.productCode || '').trim();
+    const requested = purpose(req.query.availability_type);
     const product = await prisma.product.findFirst({
       where: {
-        tenantId: tenant.id,
-        productCode: { equals: code, mode: 'insensitive' },
-        status: { notIn: ['Discontinued', 'discontinued'] }
+        ...publicWhere(tenant.id, tenant.businessType, requested),
+        productCode: { equals: code, mode: 'insensitive' }
       },
       select: {
         ...PUBLIC_PRODUCT_CARD_SELECT,
@@ -440,12 +406,14 @@ router.get('/products/:tenantSlug/:productCode', async (req, res, next) => {
       tenantId: tenant.id,
       businessType: tenant.businessType,
       product,
+      refMode: publicMode(product, tenant.businessType, requested),
       limit: 8
     });
 
-    const formatted = formatPublicProduct(product, tenant.businessType, { includeDetails: true });
+    const formatted = formatPublicProduct(product, tenant.businessType, { includeDetails: true, requested });
     const sellableQty = Math.max(0, Number(product.totalQuantity || 0) - Number(product.damagedQuantity || 0));
-    formatted.remaining_quantity = sellableQty;
+    formatted.available_modes = ['rent', 'sell'].filter(value => publicMode(product, tenant.businessType, value));
+    if (formatted.availability_type === 'sell') formatted.remaining_quantity = sellableQty;
 
     res.status(200).json({
       status: 'success',
@@ -473,11 +441,11 @@ router.get('/products/:tenantSlug/:productCode/availability', async (req, res, n
     }
 
     const code = String(req.params.productCode || '').trim();
+    const requested = 'rent';
     const product = await prisma.product.findFirst({
       where: {
-        tenantId: tenant.id,
-        productCode: { equals: code, mode: 'insensitive' },
-        status: { notIn: ['Discontinued', 'discontinued'] }
+        ...publicWhere(tenant.id, tenant.businessType, requested),
+        productCode: { equals: code, mode: 'insensitive' }
       },
       select: {
         id: true,
@@ -573,17 +541,18 @@ router.post('/products/:tenantSlug/:productCode/inquiries', async (req, res, nex
     }
 
     const code = String(req.params.productCode || '').trim();
+    const requested = purpose(req.body?.inquiry_type);
     const product = await prisma.product.findFirst({
       where: {
-        tenantId: tenant.id,
-        productCode: { equals: code, mode: 'insensitive' },
-        status: { notIn: ['Discontinued', 'discontinued'] }
+        ...publicWhere(tenant.id, tenant.businessType, requested),
+        productCode: { equals: code, mode: 'insensitive' }
       },
       select: {
         id: true,
         productName: true,
         productCode: true,
-        availabilityType: true
+        availabilityType: true,
+        salePrice: true
       }
     });
 
@@ -600,7 +569,7 @@ router.post('/products/:tenantSlug/:productCode/inquiries', async (req, res, nex
     }
 
     const data = parsed.data;
-    const mode = resolveEffectiveProductMode(product.availabilityType, tenant.businessType);
+    const mode = publicMode(product, tenant.businessType, requested);
     if (mode === 'rent' && data.inquiry_type !== 'rent') {
       return res.status(400).json({ status: 'error', message: 'This product is available for rent only.' });
     }

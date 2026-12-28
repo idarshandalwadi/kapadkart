@@ -1,3 +1,4 @@
+import { publicWhere, publicMode } from '../products/visibility.js';
 import { prisma } from '../../config/prisma.js';
 
 /**
@@ -14,50 +15,21 @@ export const PUBLIC_PRODUCT_CARD_SELECT = {
   brand: true,
   gender: true,
   color: true,
-  dailyRent: true,
   salePrice: true,
   availabilityType: true,
   status: true,
   createdAt: true
 };
 
-/**
- * Resolve allowed product availability types for a tenant's businessType.
- */
-export function allowedAvailabilityForBusiness(businessType) {
-  const bt = String(businessType || 'SALES_AND_RENTAL').toUpperCase();
-  if (bt === 'RENTAL') return ['rent', 'both'];
-  if (bt === 'SALES') return ['sell', 'both'];
-  return ['rent', 'sell', 'both'];
-}
-
-/**
- * Resolve effective display mode ('rent' | 'sell' | 'both') for a product inside a tenant.
- */
-export function resolveEffectiveProductMode(productAvailability, businessType) {
-  const bt = String(businessType || 'SALES_AND_RENTAL').toUpperCase();
-  if (bt === 'RENTAL') return 'rent';
-  if (bt === 'SALES') return 'sell';
-  const avail = String(productAvailability || 'both').toLowerCase();
-  if (avail === 'rent' || avail === 'sell' || avail === 'both') return avail;
-  return 'both';
-}
-
-/**
- * Format a product row into a strictly public-safe payload.
- */
-export function formatPublicProduct(p, businessType, { includeDetails = false } = {}) {
-  const mode = resolveEffectiveProductMode(p.availabilityType, businessType);
-  const dailyRent = mode === 'sell' ? null : Number(p.dailyRent || 0);
-  const salePrice = mode === 'rent' ? null : Number(p.salePrice || 0);
-
+export function formatPublicProduct(p, businessType, { includeDetails = false, requested = '' } = {}) {
+  const mode = publicMode(p, businessType, requested);
+  if (!mode) return null;
   const base = {
     product_name: p.productName,
     product_code: p.productCode,
     image: p.image || '',
     image2: p.image2 || '',
-    daily_rent: dailyRent,
-    sale_price: salePrice,
+    ...(mode === 'sell' ? { sale_price: Number(p.salePrice) } : {}),
     availability_type: mode,
     category: p.category || null,
     brand: p.brand || null,
@@ -89,8 +61,8 @@ function scoreCandidate(ref, candidate, refMode) {
   if (norm(ref.color) && norm(ref.color) === norm(candidate.color)) score += 1;
 
   // Similar price band (±30%)
-  const refPrice = refMode === 'sell' ? Number(ref.salePrice || 0) : Number(ref.dailyRent || 0);
-  const candPrice = refMode === 'sell' ? Number(candidate.salePrice || 0) : Number(candidate.dailyRent || 0);
+  const refPrice = refMode === 'sell' ? Number(ref.salePrice || 0) : 0;
+  const candPrice = refMode === 'sell' ? Number(candidate.salePrice || 0) : 0;
   if (refPrice > 0 && candPrice > 0) {
     const ratio = Math.abs(candPrice - refPrice) / refPrice;
     if (ratio <= 0.3) score += 2;
@@ -103,16 +75,11 @@ function scoreCandidate(ref, candidate, refMode) {
  * Recommend related products strictly within the SAME tenant.
  * Bounded single query (take: 60), single-pass O(n) scoring, tie-break by newest collection first.
  */
-export async function getSameTenantRecommendations({ tenantId, businessType, product, limit = 8 }) {
-  const allowedAvail = allowedAvailabilityForBusiness(businessType);
-  const refMode = resolveEffectiveProductMode(product.availabilityType, businessType);
-
+export async function getSameTenantRecommendations({ tenantId, businessType, product, refMode, limit = 8 }) {
   const candidates = await prisma.product.findMany({
     where: {
-      tenantId,
-      id: { not: product.id },
-      status: { notIn: ['Discontinued', 'discontinued'] },
-      availabilityType: { in: allowedAvail }
+      ...publicWhere(tenantId, businessType, refMode),
+      id: { not: product.id }
     },
     select: PUBLIC_PRODUCT_CARD_SELECT,
     orderBy: { createdAt: 'desc' },
@@ -130,7 +97,7 @@ export async function getSameTenantRecommendations({ tenantId, businessType, pro
       return b.createdMs - a.createdMs; // latest collection first
     })
     .slice(0, limit)
-    .map(({ candidate }) => formatPublicProduct(candidate, businessType));
+    .map(({ candidate }) => formatPublicProduct(candidate, businessType, { requested: refMode })).filter(Boolean);
 
   return ranked;
 }

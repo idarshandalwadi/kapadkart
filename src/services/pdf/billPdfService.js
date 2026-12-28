@@ -364,12 +364,11 @@ export async function generateBillPdfBuffer({ imageOwners, record, type = 'sale'
     doc.text('QTY', colX.qty, currentY + 4, { width: colX.qtyWidth, align: 'right' });
 
     if (isBooking) {
-      doc.text('RENT/DAY', colX.rate, currentY + 4, { width: colX.rateWidth, align: 'right' });
       doc.text('DAYS', colX.days, currentY + 4, { width: colX.daysWidth, align: 'right' });
     } else {
       doc.text('UNIT PRICE', colX.rate, currentY + 4, { width: colX.rateWidth, align: 'right' });
     }
-    doc.text('AMOUNT', colX.total, currentY + 4, { width: colX.totalWidth - 4, align: 'right' });
+    if (!isBooking) doc.text('AMOUNT', colX.total, currentY + 4, { width: colX.totalWidth - 4, align: 'right' });
     return currentY + 15;
   }
 
@@ -382,7 +381,7 @@ export async function generateBillPdfBuffer({ imageOwners, record, type = 'sale'
     const code = item.product_code || item.productCode || item.product?.productCode || '';
     const itemText = code ? `${name} (${code})` : name;
     const qty = item.quantity || 1;
-    const rate = isBooking ? (item.unit_rent ?? item.unitRent ?? 0) : (item.unit_price ?? item.unitPrice ?? 0);
+    const rate = (item.unit_price ?? item.unitPrice ?? 0);
     const lineTotal = item.total_amount ?? item.totalAmount ?? (qty * rate);
 
     const nameHeight = doc.font(fontRegular).fontSize(7.4).heightOfString(itemText, {
@@ -467,13 +466,12 @@ export async function generateBillPdfBuffer({ imageOwners, record, type = 'sale'
       .text(String(qty), colX.qty, rowY + 3, { width: colX.qtyWidth, align: 'right' });
 
     if (isBooking) {
-      doc.text(cur(rate), colX.rate, rowY + 3, { width: colX.rateWidth, align: 'right' });
       doc.text(String(item.rental_days || item.rentalDays || 1), colX.days, rowY + 3, { width: colX.daysWidth, align: 'right' });
     } else {
       doc.text(cur(rate), colX.rate, rowY + 3, { width: colX.rateWidth, align: 'right' });
     }
 
-    doc.text(cur(lineTotal), colX.total, rowY + 3, { width: colX.totalWidth - 4, align: 'right' });
+    if (!isBooking) doc.text(cur(lineTotal), colX.total, rowY + 3, { width: colX.totalWidth - 4, align: 'right' });
 
     y = Math.max(itemEndY + 3, rowY + 16);
     doc.strokeColor('#DDDDDD').lineWidth(0.5).moveTo(margin, y).lineTo(margin + contentWidth, y).stroke();
@@ -483,29 +481,17 @@ export async function generateBillPdfBuffer({ imageOwners, record, type = 'sale'
   const discount = Math.max(0, Number(record?.discount_amount || record?.discountAmount || 0));
   const taxRate = Number(record?.tax_rate ?? record?.taxRate ?? 0);
   const tax = Math.max(0, Number(record?.tax_amount || record?.taxAmount || 0));
-  const secDeposit = isBooking ? Math.max(0, Number(record?.security_deposit || record?.securityDeposit || 0)) : 0;
-  const accessoriesPrice = isBooking ? Math.max(0, Number(record?.accessories_price || record?.accessoriesPrice || 0)) : 0;
-
-  const duration = isBooking ? Math.max(1, Number(record?.rental_days || record?.rentalDays || 1)) : 1;
   const itemsSum = (items || []).reduce((sum, it) => {
     const q = it.quantity || 1;
-    const rate = isBooking ? (it.unit_rent ?? it.unitRent ?? 0) : (it.unit_price ?? it.unitPrice ?? 0);
-    const lineTotal = it.total_amount ?? it.totalAmount ?? (q * rate * duration);
+    const rate = (it.unit_price ?? it.unitPrice ?? 0);
+    const lineTotal = it.total_amount ?? it.totalAmount ?? (q * rate);
     return sum + Number(lineTotal);
   }, 0);
 
   const rawSubtotal = record?.subtotal !== '' && record?.subtotal != null ? Number(record?.subtotal) : null;
   const productsSubtotal = itemsSum > 0 ? itemsSum : (rawSubtotal != null && !Number.isNaN(rawSubtotal) ? rawSubtotal : 0);
 
-  const totalSubtotal = productsSubtotal + accessoriesPrice;
-
-  const depositPaid = isBooking
-    ? Boolean(record?.deposit_paid || record?.depositPaid)
-    : false;
-
-  const baseRentalTotal = isBooking
-    ? Number(record?.rental_total ?? record?.rentalTotal ?? Math.max(0, totalSubtotal - discount + tax))
-    : Number(record?.sale_total ?? record?.saleTotal ?? Math.max(0, productsSubtotal - discount + tax));
+  const saleTotal = Number(record?.sale_total ?? record?.saleTotal ?? Math.max(0, productsSubtotal - discount + tax));
 
   const rawPaid = record?.paid_amount !== '' && record?.paid_amount != null
     ? Number(record?.paid_amount || record?.paidAmount)
@@ -517,112 +503,78 @@ export async function generateBillPdfBuffer({ imageOwners, record, type = 'sale'
     : null;
   const due = rawDue != null && !Number.isNaN(rawDue)
     ? Math.max(0, rawDue)
-    : Math.max(0, baseRentalTotal - paid);
+    : Math.max(0, saleTotal - paid);
 
-  const estimatedSummaryHeight = 28 + 14 + 9 + (9 * 13) + 8;
-  if (y + estimatedSummaryHeight > bottomContentLimit) {
-    addInvoicePage();
-  } else {
-    y += 28;
-  }
-  // Full-width divider line above Payment Summary
-  doc.strokeColor('#CCCCCC').lineWidth(1).moveTo(margin, y).lineTo(margin + contentWidth, y).stroke();
-  y += 14;
-
-  const panelWidth = 175;
-  const panelX = margin + contentWidth - panelWidth;
-  doc.font(fontBold).fontSize(6.4).fillColor('#444444').text('PAYMENT SUMMARY', panelX, y);
-  y += 9;
-
-  let rowY = y;
-  function drawSummaryRow({ label, value, color = '#111111', isBold = false, isFinal = false, isDue = false, hasBorder = true }) {
-    if (rowY + 14 > bottomContentLimit) {
+  // Public booking confirmations omit financial and payment information.
+  if (!isBooking) {
+    const estimatedSummaryHeight = 28 + 14 + 9 + (9 * 13) + 8;
+    if (y + estimatedSummaryHeight > bottomContentLimit) {
       addInvoicePage();
-      rowY = y;
-    }
-    const fontSize = (isFinal || isDue) ? 8.8 : 7.8;
-    const labelFont = (isBold || isFinal || isDue) ? fontBold : fontRegular;
-    const valFont = (isBold || isFinal || isDue) ? fontBold : fontRegular;
-
-    doc.font(labelFont).fontSize(fontSize).fillColor(color).text(label, panelX, rowY + 2, { lineBreak: false });
-    doc.font(valFont).fontSize(fontSize).fillColor(color).text(value, panelX, rowY + 2, { width: panelWidth, align: 'right', lineBreak: false });
-    rowY += 13;
-    if (hasBorder) {
-      doc.strokeColor('#DDDDDD').lineWidth(0.5).moveTo(panelX, rowY).lineTo(panelX + panelWidth, rowY).stroke();
-    }
-  }
-
-  // 1. Subtotal
-  drawSummaryRow({ label: isBooking ? 'Rental Subtotal' : 'Subtotal', value: cur(productsSubtotal) });
-
-  // 1.1 Accessories
-  if (isBooking && accessoriesPrice > 0) {
-    drawSummaryRow({ label: 'Accessories', value: cur(accessoriesPrice) });
-  }
-
-  // 2. Instant Discount (Red)
-  if (discount > 0) {
-    drawSummaryRow({ label: 'Instant Discount', value: `-${cur(discount)}`, color: '#B91C1C' });
-  }
-
-  // 3. Tax (Only shown if tax amount and tax rate > 0)
-  if (tax > 0 && taxRate > 0) {
-    const taxLabel = `Tax (${taxRate}%)`;
-    drawSummaryRow({ label: taxLabel, value: cur(tax) });
-  }
-
-  // 4. Breakdown based on Rental vs Sales & Deposit Paid vs Pending
-  if (isBooking && secDeposit > 0) {
-    if (depositPaid) {
-      // Case A: Deposit is Paid
-      drawSummaryRow({ label: 'Final Rental Amount', value: cur(baseRentalTotal), isBold: true });
-      if (paid > 0) {
-        drawSummaryRow({ label: 'Advance Rent Paid (Jama)', value: `-${cur(paid)}`, color: '#15803D', isBold: true });
-      }
-      if (due > 0) {
-        drawSummaryRow({ label: 'Remaining Rent Due (Baki)', value: cur(due), color: '#B45309', isBold: true, isDue: true });
-      } else {
-        drawSummaryRow({ label: 'Remaining Rent Due (Baki)', value: cur(0), color: '#15803D', isBold: true, isDue: true });
-      }
-      drawSummaryRow({ label: 'Security Deposit Held', value: cur(secDeposit), color: '#15803D', isBold: true, hasBorder: false });
     } else {
-      // Case B: Deposit is NOT Paid (Pending to be collected at pickup)
-      drawSummaryRow({ label: 'Final Rental Amount', value: cur(baseRentalTotal), isBold: true });
-      if (paid > 0) {
-        drawSummaryRow({ label: 'Advance Rent Paid (Jama)', value: `-${cur(paid)}`, color: '#15803D', isBold: true });
+      y += 28;
+    }
+    // Full-width divider line above Payment Summary
+    doc.strokeColor('#CCCCCC').lineWidth(1).moveTo(margin, y).lineTo(margin + contentWidth, y).stroke();
+    y += 14;
+
+    const panelWidth = 175;
+    const panelX = margin + contentWidth - panelWidth;
+    doc.font(fontBold).fontSize(6.4).fillColor('#444444').text('PAYMENT SUMMARY', panelX, y);
+    y += 9;
+
+    let rowY = y;
+    function drawSummaryRow({ label, value, color = '#111111', isBold = false, isFinal = false, isDue = false, hasBorder = true }) {
+      if (rowY + 14 > bottomContentLimit) {
+        addInvoicePage();
+        rowY = y;
       }
-      if (due > 0) {
-        drawSummaryRow({ label: 'Remaining Rent Due (Baki)', value: cur(due), color: '#B45309', isBold: true, isDue: true });
-      }
-      drawSummaryRow({ label: 'Security Deposit (Pending)', value: cur(secDeposit), color: '#B45309', isBold: true });
-      const totalPendingAtPickup = due + secDeposit;
-      if (totalPendingAtPickup > 0) {
-        drawSummaryRow({ label: 'Total Due at Pickup', value: cur(totalPendingAtPickup), color: '#B45309', isBold: true, isDue: true, hasBorder: false });
+      const fontSize = (isFinal || isDue) ? 8.8 : 7.8;
+      const labelFont = (isBold || isFinal || isDue) ? fontBold : fontRegular;
+      const valFont = (isBold || isFinal || isDue) ? fontBold : fontRegular;
+
+      doc.font(labelFont).fontSize(fontSize).fillColor(color).text(label, panelX, rowY + 2, { lineBreak: false });
+      doc.font(valFont).fontSize(fontSize).fillColor(color).text(value, panelX, rowY + 2, { width: panelWidth, align: 'right', lineBreak: false });
+      rowY += 13;
+      if (hasBorder) {
+        doc.strokeColor('#DDDDDD').lineWidth(0.5).moveTo(panelX, rowY).lineTo(panelX + panelWidth, rowY).stroke();
       }
     }
-  } else {
-    // Standard Sales or Booking with 0 deposit
-    const isFullyPaidSame = Math.abs(baseRentalTotal - paid) < 0.01 && paid > 0;
+
+    // 1. Subtotal
+    drawSummaryRow({ label: 'Subtotal', value: cur(productsSubtotal) });
+
+    // 2. Instant Discount (Red)
+    if (discount > 0) {
+      drawSummaryRow({ label: 'Instant Discount', value: `-${cur(discount)}`, color: '#B91C1C' });
+    }
+
+    // 3. Tax (Only shown if tax amount and tax rate > 0)
+    if (tax > 0 && taxRate > 0) {
+      const taxLabel = `Tax (${taxRate}%)`;
+      drawSummaryRow({ label: taxLabel, value: cur(tax) });
+    }
+
+    const isFullyPaidSame = Math.abs(saleTotal - paid) < 0.01 && paid > 0;
     if (isFullyPaidSame) {
-      drawSummaryRow({ label: 'Final / Paid Amount', value: cur(baseRentalTotal), isBold: true, isFinal: true, hasBorder: false });
+      drawSummaryRow({ label: 'Final / Paid Amount', value: cur(saleTotal), isBold: true, isFinal: true, hasBorder: false });
     } else {
-      drawSummaryRow({ label: isBooking ? 'Final Rental Amount' : 'Final Amount', value: cur(baseRentalTotal), isBold: true, isFinal: true, hasBorder: false });
+      drawSummaryRow({ label: 'Final Amount', value: cur(saleTotal), isBold: true, isFinal: true, hasBorder: false });
       if (paid > 0) {
-        drawSummaryRow({ label: isBooking ? 'Advance Rent Paid (Jama)' : 'Paid Amount', value: cur(paid), color: '#15803D', isBold: true, hasBorder: false });
+        drawSummaryRow({ label: 'Paid Amount', value: cur(paid), color: '#15803D', isBold: true, hasBorder: false });
       }
     }
     if (due > 0) {
-      drawSummaryRow({ label: isBooking ? 'Remaining Rent Due (Baki)' : 'Remaining Due (Baki)', value: cur(due), color: '#B45309', isBold: true, isDue: true, hasBorder: false });
+      drawSummaryRow({ label: 'Remaining Due (Baki)', value: cur(due), color: '#B45309', isBold: true, isDue: true, hasBorder: false });
     }
-  }
 
-  y = rowY + 8;
+    y = rowY + 8;
+  }
 
   // 5. UPI QR Code & Social Media QR Codes in Dashed White Box
   const upiId = settings?.upi_id || settings?.upiId;
   const vpa = extractUpiVpa(upiId);
-  const upiUri = vpa
-    ? buildUpiUri({ upiId: vpa, payeeName: companyName, amount: due > 0 ? due : baseRentalTotal, billNo, currency: 'INR' })
+  const upiUri = !isBooking && vpa
+    ? buildUpiUri({ upiId: vpa, payeeName: companyName, amount: due > 0 ? due : saleTotal, billNo, currency: 'INR' })
     : null;
 
   const whatsappUrl = String(settings?.whatsapp_url || settings?.whatsappUrl || '').trim();
@@ -687,33 +639,6 @@ export async function generateBillPdfBuffer({ imageOwners, record, type = 'sale'
 
       y += qrBoxHeight + 8;
     }
-  }
-
-  // 5.1 Bilingual Security Deposit Policy Note
-  if (isBooking && secDeposit > 0 && y < pageHeight - 95) {
-    const formattedDep = cur(secDeposit);
-    const engText = depositPaid
-      ? `Security deposit of ${formattedDep} is held separately and is not included in this bill.`
-      : `Security deposit of ${formattedDep} is pending and must be paid at pickup/handover.`;
-    const gujText = depositPaid
-      ? `${formattedDep} ની સિક્યોરિટી ડિપોઝિટ અલગથી રાખવામાં આવે છે અને તે આ બિલમાં શામેલ નથી.`
-      : `${formattedDep} ની સિક્યોરિટી ડિપોઝિટ બાકી છે અને પીકઅપ/ડિલિવરી વખતે ચૂકવવાની રહેશે.`;
-
-    const noteBoxY = y;
-    doc.save();
-    doc.roundedRect(margin, noteBoxY, contentWidth, 24, 3)
-      .fillColor(depositPaid ? '#F0FDF4' : '#FFFBEB')
-      .strokeColor(depositPaid ? '#BBF7D0' : '#FDE68A')
-      .lineWidth(0.5)
-      .fillAndStroke();
-    doc.restore();
-
-    doc.font(fontRegular).fontSize(6.8).fillColor(depositPaid ? '#166534' : '#92400E')
-      .text(engText, margin + 8, noteBoxY + 3.5, { width: contentWidth - 16 });
-    doc.font(fontRegular).fontSize(6.8).fillColor(depositPaid ? '#166534' : '#92400E')
-      .text(gujText, margin + 8, noteBoxY + 12.5, { width: contentWidth - 16 });
-
-    y = noteBoxY + 30;
   }
 
   // 6. Notes & Terms & Conditions (with measured height checks to prevent overflow blank pages)
